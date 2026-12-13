@@ -16,6 +16,13 @@ export function weekDays(date) {
   ));
 }
 
+/** The last `n` days ending today (inclusive). */
+export function lastNDays(n, date) {
+  return Array.from({ length: n }, (_, index) => (
+    new Date(date.getFullYear(), date.getMonth(), date.getDate() - (n - 1 - index))
+  ));
+}
+
 /** A y-axis top that fits the data with some headroom, in steps of `step`. */
 export function niceMax(value, step = 25) {
   const top = Math.ceil(((Number(value) || 0) * 1.1) / step) * step;
@@ -38,6 +45,30 @@ export function linePoints(values, box, max) {
     const x = count === 1 ? box.left + box.width / 2 : box.left + (index / (count - 1)) * box.width;
     if (value === null || value === undefined) return { x, y: null, value: null };
     return { x, y: box.top + box.height - (Math.min(Math.max(value, 0), max) / max) * box.height, value };
+  });
+}
+
+/**
+ * Stacked bar geometry. Each day is a list of non-negative segment values, stacked from
+ * the bottom in the given order. Days still to come (null) get a slot but no bars.
+ * Bars share the leftover width after a gap of `gap` pixels between neighbors.
+ */
+export function stackedBars(series, box, max, gap = 4) {
+  const count = series.length;
+  const slot = count ? box.width / count : 0;
+  const barWidth = Math.max(slot - gap, 1);
+  return series.map((segments, index) => {
+    const x = box.left + index * slot + (slot - barWidth) / 2;
+    if (segments == null) return { x, width: barWidth, total: null, segments: [] };
+    let stacked = 0;
+    const drawn = segments.map((value) => {
+      const amount = Math.max(Number(value) || 0, 0);
+      const y = box.top + box.height - ((stacked + amount) / max) * box.height;
+      const height = (amount / max) * box.height;
+      stacked += amount;
+      return { value: amount, y, height };
+    });
+    return { x, width: barWidth, total: stacked, segments: drawn };
   });
 }
 

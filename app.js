@@ -14,23 +14,20 @@ import {
   deleteMeal,
   getSetting,
   importSnapshot,
+  initStorage,
   listHistory,
   listMeals,
   readSnapshot,
   saveHistoryEntry,
   saveMeal,
   saveSetting,
-} from "./src/db.js";
-import {
-  backupFileName,
-  backupOverdue,
-  buildBackup,
-  daysSinceBackup,
-  parseBackup,
-} from "./src/backup.js";
-import { downloadBackup, driveConfigured, uploadBackup } from "./src/drive.js";
+} from "./src/storage.js";
+import { signInWithGoogle, signOut, getCurrentUser } from "./src/auth.js";
+import { readSnapshotFromCache } from "./src/firestore-db.js";
+import QRCode from "qrcode";
+import { readProfileCache, clearProfileCache, refreshProfileCache } from "./src/user-profile.js";
 import { goalReached, goalsFromHistory, goalsOnDay } from "./src/store.js";
-import { linePoints, monthDays, niceMax, pathFor, weekDays, yTicks } from "./src/charts.js";
+import { lastNDays, linePoints, monthDays, niceMax, pathFor, stackedBars, weekDays, yTicks } from "./src/charts.js";
 import {
   DEFAULT_ORDER,
   FIXED_FIRST,
@@ -43,6 +40,7 @@ import {
 
 const appScroll = document.querySelector("#app-scroll");
 const appHeader = document.querySelector(".app-header");
+const yearHead = document.querySelector(".year-head");
 const form = document.querySelector("#calc-form");
 const results = document.querySelector("#results");
 const errors = document.querySelector("#form-errors");
@@ -473,6 +471,18 @@ function renderResults(result) {
 let editing = false;
 let hasSavedResults = false;
 const homeMacros = document.querySelector("#home-macros");
+const homeSplitCard = document.querySelector("#home-split-card");
+const homeWorkoutCard = document.querySelector("#home-workout-card");
+const homeWorkoutDay = document.querySelector("#home-workout-day");
+const homeWorkoutList = document.querySelector("#home-workout-list");
+const homeNoWorkouts = document.querySelector("#home-no-workouts");
+
+const homeRestDay = document.querySelector("#home-rest-day");
+const homeAddWorkoutsBtn = document.querySelector("#home-add-workouts-btn");
+homeAddWorkoutsBtn.addEventListener("click", () => {
+  showTab("train");
+  openAddWorkouts();
+});
 
 function setMacrosPrompt(visible) {
   homeMacros.hidden = !visible;
@@ -484,7 +494,13 @@ function showForm() {
   results.hidden = true;
 }
 
-function discardResults() {
+async function discardResults() {
+  const confirmed = await askConfirm({
+    title: "Delete macros?",
+    body: "Your calculated calories and macro targets will be removed.",
+    confirmLabel: "Delete",
+  });
+  if (!confirmed) return;
   hasSavedResults = false;
   dayTargets = null;
   forgetTodaysGoals();
@@ -506,17 +522,19 @@ function showSavedResults() {
 
 async function persist(result) {
   const snapshot = readForm();
-  await saveSetting("profile", snapshot);
-  await saveHistoryEntry({
-    profile: snapshot,
-    result: {
-      calories: result.calories,
-      proteinG: result.proteinG,
-      carbsG: result.carbsG,
-      fatG: result.fatG,
-      preset: result.presetLabel,
-    },
-  });
+  await Promise.all([
+    saveSetting("profile", snapshot),
+    saveHistoryEntry({
+      profile: snapshot,
+      result: {
+        calories: result.calories,
+        proteinG: result.proteinG,
+        carbsG: result.carbsG,
+        fatG: result.fatG,
+        preset: result.presetLabel,
+      },
+    }),
+  ]);
 }
 
 let foods = [];
@@ -681,12 +699,6 @@ function setOpenMeal(list, id) {
   });
 }
 
-async function refreshMeals() {
-  const meals = await listMeals();
-  renderToday(meals);
-  renderDietDay(meals);
-}
-
 function renderToday(meals) {
   const today = mealDay(new Date().toISOString());
   const rows = meals.filter((meal) => mealDay(meal.createdAt) === today);
@@ -744,13 +756,18 @@ function renderMealList(list, empty, rows) {
     remove.type = "button";
     remove.setAttribute("aria-label", `Delete ${meal.food}`);
     remove.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16"/><path d="M9 7V5h6v2"/><path d="M7 7l1 13h8l1-13"/><path d="M10 11v5M14 11v5"/></svg>`;
-    remove.addEventListener("click", async () => {
-      try {
-        await deleteMeal(meal.id);
-        await refreshMeals();
-      } catch (error) {
+    remove.addEventListener("click", () => {
+      const removed = meal;
+      const idx = allMeals.findIndex((m) => m.id === removed.id);
+      allMeals = allMeals.filter((m) => m.id !== removed.id);
+      renderToday(allMeals);
+      renderDietDay(allMeals);
+      deleteMeal(removed.id).catch((error) => {
+        allMeals = [...allMeals.slice(0, idx), removed, ...allMeals.slice(idx)];
+        renderToday(allMeals);
+        renderDietDay(allMeals);
         showStatus(error.message || "Could not delete that meal.");
-      }
+      });
     });
 
     item.append(toggle, remove);
@@ -907,14 +924,71 @@ document.addEventListener("click", (event) => {
   if (!event.target.closest(".day-head")) closeDayPicker();
 });
 
-async function showDietDay(date) {
+function showDietDay(date) {
   historyDate = startOfDay(date);
   closeDayPicker();
-  try {
-    renderDietDay(await listMeals());
-  } catch (error) {
-    renderDietDay([]);
-    showStatus(error?.message || "Could not load meals.");
+  renderDietDay(allMeals);
+  renderHistoryWorkouts();
+}
+
+function renderHistoryWorkouts() {
+  const section = document.querySelector("#history-workouts");
+  const emptyEl = document.querySelector("#history-workouts-empty");
+  const listEl = document.querySelector("#history-workouts-list");
+
+  const dateKey = isoDate(historyDate);
+  const entries = recordedWorkouts[dateKey] ?? [];
+
+  if (!entries.length) {
+    section.hidden = true;
+    return;
+  }
+
+  section.hidden = false;
+  emptyEl.hidden = true;
+  listEl.hidden = false;
+  listEl.replaceChildren();
+
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    const li = document.createElement("li");
+    li.dataset.id = String(i);
+
+    const mins = Math.floor(e.time / 60);
+    const secs = (e.time % 60).toString().padStart(2, "0");
+
+    const name = document.createElement("strong");
+    name.textContent = e.exercise;
+    const detail = document.createElement("span");
+    detail.style.marginLeft = "auto";
+    detail.textContent = isCardio(e.exercise)
+      ? `${mins}:${secs} · ${e.caloriesBurnt} cal`
+      : `Set ${e.set} · ${e.reps} reps · ${mins}:${secs}`;
+
+    const toggle = document.createElement("button");
+    toggle.className = "meal-toggle";
+    toggle.type = "button";
+    toggle.setAttribute("aria-expanded", "false");
+    toggle.append(name, detail);
+    toggle.addEventListener("click", () => {
+      const current = listEl.dataset.openId;
+      setOpenMeal(listEl, current === String(i) ? "" : String(i));
+    });
+
+    const remove = document.createElement("button");
+    remove.className = "icon-btn meal-delete";
+    remove.type = "button";
+    remove.setAttribute("aria-label", `Delete set ${e.set} of ${e.exercise}`);
+    remove.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16"/><path d="M9 7V5h6v2"/><path d="M7 7l1 13h8l1-13"/><path d="M10 11v5M14 11v5"/></svg>`;
+    remove.addEventListener("click", () => {
+      recordedWorkouts[dateKey] = recordedWorkouts[dateKey].filter((_, j) => j !== i);
+      if (!recordedWorkouts[dateKey].length) delete recordedWorkouts[dateKey];
+      saveSetting("recordedWorkouts", recordedWorkouts).catch(() => {});
+      renderHistoryWorkouts();
+    });
+
+    li.append(toggle, remove);
+    listEl.append(li);
   }
 }
 
@@ -969,6 +1043,7 @@ function foodIcon(name) {
   svg.innerHTML = FOOD_ICONS[name] || FOOD_ICONS.bowl;
   return svg;
 }
+
 
 function renderFoodMenu() {
   const query = foodInput.value.trim().toLowerCase();
@@ -1039,7 +1114,7 @@ document.querySelector("#history-add-meal").addEventListener("click", () => {
 });
 document.querySelector("#cancel-meal").addEventListener("click", leaveMealForm);
 
-mealForm.addEventListener("submit", async (event) => {
+mealForm.addEventListener("submit", (event) => {
   event.preventDefault();
   if (!mealForm.reportValidity()) return;
   const data = new FormData(mealForm);
@@ -1047,25 +1122,31 @@ mealForm.addEventListener("submit", async (event) => {
   const known = foods.find((item) => item.name.toLowerCase() === food.toLowerCase());
   const now = new Date();
   const pastDay = mealReturn && mealDay(mealReturn) !== mealDay(now) ? mealReturn : null;
-  try {
-    await saveMeal({
-      createdAt: pastDay
-        ? new Date(pastDay.getFullYear(), pastDay.getMonth(), pastDay.getDate(), now.getHours(), now.getMinutes()).toISOString()
-        : undefined,
-      food,
-      quantity: Number(data.get("quantity")),
-      unit: String(data.get("unit") || "g"),
-      calories: Number(data.get("calories")),
-      protein: Number(data.get("protein")),
-      carbs: Number(data.get("carbs")),
-      fat: Number(data.get("fat")),
-      icon: known?.icon || "",
-    });
-    await refreshMeals();
-    leaveMealForm();
-  } catch (error) {
-    showStatus(error.message || "Could not save locally.");
-  }
+  const entry = {
+    id: crypto.randomUUID(),
+    createdAt: pastDay
+      ? new Date(pastDay.getFullYear(), pastDay.getMonth(), pastDay.getDate(), now.getHours(), now.getMinutes()).toISOString()
+      : now.toISOString(),
+    food,
+    quantity: Number(data.get("quantity")),
+    unit: String(data.get("unit") || "g"),
+    calories: Number(data.get("calories")),
+    protein: Number(data.get("protein")),
+    carbs: Number(data.get("carbs")),
+    fat: Number(data.get("fat")),
+    icon: known?.icon || "",
+  };
+  // Optimistically update the UI before the network write completes.
+  allMeals = [entry, ...allMeals];
+  renderToday(allMeals);
+  renderDietDay(allMeals);
+  leaveMealForm();
+  saveMeal(entry).catch((error) => {
+    allMeals = allMeals.filter((m) => m.id !== entry.id);
+    renderToday(allMeals);
+    renderDietDay(allMeals);
+    showStatus(error.message || "Could not save meal.");
+  });
 });
 
 form.addEventListener("submit", async (event) => {
@@ -1081,12 +1162,10 @@ form.addEventListener("submit", async (event) => {
   profile = input;
   renderResults(result);
   appScroll.scrollTo({ top: 0, left: 0, behavior: "smooth" });
-  try {
-    await persist(result);
-    showStatus("Saved.");
-  } catch (error) {
+  showStatus("Saved.");
+  persist(result).catch((error) => {
     showStatus(error.message || "Could not save locally.");
-  }
+  });
 });
 
 form.addEventListener("change", () => {
@@ -1115,16 +1194,1002 @@ document.querySelectorAll("[data-gender]").forEach((button) => {
 
 document.querySelector("#clear-btn").addEventListener("click", discardResults);
 
-const splitHome = document.querySelector("#split-home");
 const splitOptions = document.querySelector("#split-options");
 
-function showSplitOptions(open) {
-  splitHome.hidden = open;
-  splitOptions.hidden = !open;
+const WEEK_DAYS_SHORT = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+const SPLITS = [
+  {
+    id: "full-body",
+    label: "Full Body",
+    desc: "Train every major muscle group each session. Great for beginners or anyone with 3 days a week.",
+    days: 3,
+    schedule: ["Full Body", "Rest", "Full Body", "Rest", "Full Body", "Rest", "Rest"],
+  },
+  {
+    id: "push-pull-legs",
+    label: "Push Pull Legs",
+    desc: "Group muscles by movement — push (chest, shoulders, triceps), pull (back, biceps), and legs. High frequency for intermediate lifters.",
+    days: 6,
+    schedule: ["Push", "Pull", "Legs", "Push", "Pull", "Legs", "Rest"],
+  },
+  {
+    id: "upper-lower",
+    label: "Upper/Lower",
+    desc: "Alternate upper and lower body sessions for a solid balance of frequency and volume.",
+    days: 4,
+    schedule: ["Upper", "Lower", "Rest", "Upper", "Lower", "Rest", "Rest"],
+  },
+  {
+    id: "body-part",
+    label: "Body Part",
+    desc: "Dedicate each session to one muscle group for maximum focus and volume. The classic bodybuilder approach.",
+    days: 5,
+    schedule: ["Chest", "Back", "Shoulders", "Arms", "Legs", "Rest", "Rest"],
+  },
+  {
+    id: "custom",
+    label: "Custom",
+    desc: "Build your own split around your schedule, goals, and recovery needs.",
+    days: null,
+    schedule: null,
+  },
+];
+
+const splitList = document.querySelector("#split-list");
+
+for (const split of SPLITS) {
+  const li = document.createElement("li");
+  li.className = "split-item";
+
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "split-option";
+  btn.dataset.split = split.id;
+  btn.setAttribute("aria-expanded", "false");
+  btn.innerHTML = `<strong>${split.label}</strong>`;
+
+  const detail = document.createElement("div");
+  detail.className = "split-detail";
+  detail.hidden = true;
+
+  const desc = document.createElement("p");
+  desc.className = "split-desc";
+  desc.textContent = split.desc;
+  detail.append(desc);
+
+  if (split.schedule) {
+    const daysLabel = document.createElement("p");
+    daysLabel.className = "split-days-label";
+    daysLabel.textContent = `${split.days} days / week`;
+    detail.append(daysLabel);
+
+    const schedule = document.createElement("ul");
+    schedule.className = "split-schedule";
+    split.schedule.forEach((workout, index) => {
+      const row = document.createElement("li");
+      const isRest = workout === "Rest";
+      row.innerHTML = `<span class="split-day-name">${WEEK_DAYS_SHORT[index]}</span><span class="${isRest ? "split-rest" : "split-workout"}">${workout}</span>`;
+      schedule.append(row);
+    });
+    detail.append(schedule);
+  }
+
+  const startBtn = document.createElement("button");
+  startBtn.type = "button";
+  startBtn.className = "primary split-start";
+  startBtn.textContent = "Begin";
+  startBtn.addEventListener("click", () => openPlanBuilder(split));
+  detail.append(startBtn);
+
+  btn.addEventListener("click", () => {
+    const isOpen = btn.getAttribute("aria-expanded") === "true";
+    // Close all
+    splitList.querySelectorAll(".split-option").forEach((b) => b.setAttribute("aria-expanded", "false"));
+    splitList.querySelectorAll(".split-detail").forEach((d) => { d.hidden = true; });
+    // Open this one if it was closed
+    if (!isOpen) {
+      btn.setAttribute("aria-expanded", "true");
+      detail.hidden = false;
+    }
+  });
+
+  li.append(btn, detail);
+  splitList.append(li);
 }
 
-document.querySelector("#split-open").addEventListener("click", () => showSplitOptions(true));
-document.querySelector("#split-cancel").addEventListener("click", () => showSplitOptions(false));
+let workoutPlan = null;
+let recordedWorkouts = {};
+
+const trainHome = document.querySelector("#train-home");
+const trainDayLabel = document.querySelector("#train-day-label");
+const trainEmpty = document.querySelector("#train-empty");
+const trainNoWorkouts = document.querySelector("#train-no-workouts");
+const trainList = document.querySelector("#train-list");
+const trainActions = document.querySelector("#train-actions");
+const changePlanBtn = document.querySelector("#change-plan");
+const deletePlanBtn = document.querySelector("#delete-plan");
+
+function renderHomeWorkoutCard() {
+  if (!workoutPlan) { homeWorkoutCard.hidden = true; return; }
+  const dayIndex = (new Date().getDay() + 6) % 7;
+  const split = SPLITS.find((s) => s.id === workoutPlan.splitId);
+  const dayType = split?.schedule?.[dayIndex] ?? "";
+  const workouts = (workoutPlan.workouts[String(dayIndex)] ?? workoutPlan.workouts[dayIndex]) ?? [];
+  const isRest = dayType === "Rest";
+  homeWorkoutDay.textContent = dayType ? `Today · ${dayType}` : "Today";
+
+  if (isRest) {
+    homeRestDay.hidden = false;
+    homeWorkoutList.hidden = true;
+    homeNoWorkouts.hidden = true;
+    homeWorkoutCard.hidden = false;
+    return;
+  }
+
+  homeRestDay.hidden = true;
+
+  if (workouts.length === 0) {
+    homeWorkoutList.hidden = true;
+    homeNoWorkouts.hidden = false;
+    homeWorkoutCard.hidden = false;
+    return;
+  }
+
+  homeNoWorkouts.hidden = true;
+
+  const dateKey = isoDate(new Date());
+  const next = workouts.find((w) =>
+    (recordedWorkouts[dateKey] ?? []).filter((e) => e.exercise === w.exercise).length < w.sets
+  );
+
+  if (!next) { homeWorkoutCard.hidden = true; return; }
+
+  const PLAY_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M6.5 3.5a1.5 1.5 0 0 0-1.5 1.5v14a1.5 1.5 0 0 0 2.25 1.3l11-7a1.5 1.5 0 0 0 0-2.6l-11-7A1.5 1.5 0 0 0 6.5 3.5z"/></svg>`;
+
+  homeWorkoutList.replaceChildren();
+  const li = document.createElement("li");
+  li.dataset.id = "0";
+
+  const name = document.createElement("strong");
+  name.textContent = next.exercise;
+  const detail = document.createElement("span");
+  detail.textContent = isCardio(next.exercise) ? `${next.reps} min target` : `${next.sets} sets · ${next.reps} reps`;
+  const copy = document.createElement("div");
+  copy.className = "workout-row";
+  copy.append(name, detail);
+
+  const toggle = document.createElement("button");
+  toggle.className = "meal-toggle";
+  toggle.type = "button";
+  toggle.setAttribute("aria-expanded", "false");
+  toggle.append(copy);
+
+  const playBtn = document.createElement("button");
+  playBtn.className = "workout-swap-btn";
+  playBtn.style.right = "0";
+  playBtn.type = "button";
+  playBtn.setAttribute("aria-label", `Start ${next.exercise}`);
+  playBtn.innerHTML = PLAY_ICON;
+  playBtn.addEventListener("click", () => {
+    showTab("train");
+    setOpenTrainItem("0");
+    trainList.querySelector('[aria-label^="Start"]')?.click();
+  });
+
+  li.classList.add("is-open");
+  li.append(toggle, playBtn);
+  homeWorkoutList.append(li);
+  homeWorkoutList.hidden = false;
+  homeNoWorkouts.hidden = true;
+  homeWorkoutCard.hidden = false;
+}
+
+function renderTrainView() {
+  planBuilder.hidden = true;
+  homeSplitCard.hidden = Boolean(workoutPlan);
+  renderHomeWorkoutCard();
+  if (!workoutPlan) {
+    trainHome.hidden = true;
+    trainActions.hidden = true;
+    splitOptions.hidden = false;
+    return;
+  }
+  splitOptions.hidden = true;
+  trainHome.hidden = false;
+  trainActions.hidden = false;
+
+  // 0=Mon … 6=Sun (JS getDay: 0=Sun, so shift by -1)
+  const dayIndex = (new Date().getDay() + 6) % 7;
+  const split = SPLITS.find((s) => s.id === workoutPlan.splitId);
+  const dayType = split?.schedule?.[dayIndex] ?? "";
+  const dayName = WEEK_DAYS_SHORT[dayIndex];
+  trainDayLabel.textContent = dayType ? `Today · ${dayType}` : "Today";
+
+  const workouts = (workoutPlan.workouts[String(dayIndex)] ?? workoutPlan.workouts[dayIndex]) ?? [];
+  const isRest = dayType === "Rest";
+  const isEmpty = !isRest && workouts.length === 0;
+  const hasWorkouts = !isRest && workouts.length > 0;
+
+  trainEmpty.hidden = !isRest;
+  trainNoWorkouts.hidden = !isEmpty;
+  trainList.hidden = !hasWorkouts;
+  document.querySelector("#train-add-btn").hidden = isRest || isEmpty;
+  clearWorkoutTimer();
+  trainList.replaceChildren();
+
+  for (let i = 0; i < workouts.length; i++) {
+    const w = workouts[i];
+    const li = document.createElement("li");
+    li.dataset.id = String(i);
+
+    const timerEl = document.createElement("p");
+    timerEl.className = "workout-timer";
+    timerEl.hidden = true;
+
+    const toggle = document.createElement("button");
+    toggle.className = "meal-toggle";
+    toggle.type = "button";
+    toggle.setAttribute("aria-expanded", "false");
+    const name = document.createElement("strong");
+    name.textContent = w.exercise;
+    const detail = document.createElement("span");
+    detail.textContent = isCardio(w.exercise) ? `${w.reps} min target` : `${w.sets} sets · ${w.reps} reps`;
+    const rowEl = document.createElement("div");
+    rowEl.className = "workout-row";
+    rowEl.append(name, detail);
+    const copy = document.createElement("div");
+    copy.append(rowEl, timerEl);
+    toggle.append(copy);
+    toggle.addEventListener("click", () => {
+      if (workoutTimer.running && workoutTimer.index !== i) return;
+      setOpenTrainItem(String(i));
+    });
+
+    const playBtn = document.createElement("button");
+    playBtn.className = "workout-swap-btn";
+    playBtn.type = "button";
+    playBtn.setAttribute("aria-label", `Start ${w.exercise}`);
+    playBtn.style.right = "88px";
+    const PLAY_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M6.5 3.5a1.5 1.5 0 0 0-1.5 1.5v14a1.5 1.5 0 0 0 2.25 1.3l11-7a1.5 1.5 0 0 0 0-2.6l-11-7A1.5 1.5 0 0 0 6.5 3.5z"/></svg>`;
+    const PAUSE_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor"/><rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor"/></svg>`;
+    playBtn.innerHTML = PLAY_ICON;
+    playBtn.addEventListener("click", () => {
+      if (workoutTimer.index === i && workoutTimer.running) {
+        const dateKey = isoDate(new Date());
+        if (!recordedWorkouts[dateKey]) recordedWorkouts[dateKey] = [];
+        let entry;
+        if (isCardio(w.exercise)) {
+          const mins = workoutTimer.elapsed / 60;
+          entry = { exercise: w.exercise, set: 1, reps: Math.round(mins * 10) / 10, time: workoutTimer.elapsed, caloriesBurnt: Math.round(mins * calsPerRep(w.exercise) * 10) / 10 };
+          workoutTimer.loggedSets.push(entry);
+          recordedWorkouts[dateKey].push(entry);
+          saveSetting("recordedWorkouts", recordedWorkouts).catch(() => {});
+          pauseWorkoutTimer();
+          swapBtn.disabled = false;
+          removeBtn.disabled = false;
+          renderTrainView();
+        } else {
+          entry = { exercise: w.exercise, set: workoutTimer.currentSet, reps: workoutTimer.currentReps, time: workoutTimer.elapsed, caloriesBurnt: Math.round(workoutTimer.currentReps * calsPerRep(w.exercise) * 10) / 10 };
+          workoutTimer.loggedSets.push(entry);
+          recordedWorkouts[dateKey].push(entry);
+          saveSetting("recordedWorkouts", recordedWorkouts).catch(() => {});
+          workoutTimer.currentSet++;
+          workoutTimer.elapsed = 0;
+          pauseWorkoutTimer();
+          if (workoutTimer.currentSet > w.sets) {
+            renderTrainView();
+          } else {
+            playBtn.innerHTML = PLAY_ICON;
+            timerEl.hidden = true;
+            swapBtn.disabled = false;
+            removeBtn.disabled = false;
+          }
+        }
+      } else {
+        if (workoutTimer.swapBtn) workoutTimer.swapBtn.disabled = false;
+        if (workoutTimer.removeBtn) workoutTimer.removeBtn.disabled = false;
+        startWorkoutTimer(i, timerEl, w.sets, w.reps, w.exercise);
+        workoutTimer.swapBtn = swapBtn;
+        workoutTimer.removeBtn = removeBtn;
+        swapBtn.disabled = true;
+        removeBtn.disabled = true;
+        playBtn.innerHTML = PAUSE_ICON;
+        timerEl.hidden = false;
+      }
+    });
+
+    const swapBtn = document.createElement("button");
+    swapBtn.className = "workout-swap-btn";
+    swapBtn.type = "button";
+    swapBtn.setAttribute("aria-label", `Swap ${w.exercise}`);
+    swapBtn.style.right = "44px";
+    swapBtn.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 16V4m0 0L3 8m4-4l4 4"/><path d="M17 8v12m0 0l4-4m-4 4l-4-4"/></svg>`;
+    const swapIdx = i;
+    swapBtn.addEventListener("click", () => {
+      const todayIdx = (new Date().getDay() + 6) % 7;
+      openSwapModal(todayIdx, swapIdx);
+    });
+
+    const removeBtn = document.createElement("button");
+    removeBtn.className = "icon-btn meal-delete";
+    removeBtn.type = "button";
+    removeBtn.setAttribute("aria-label", `Delete ${w.exercise}`);
+    removeBtn.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16"/><path d="M9 7V5h6v2"/><path d="M7 7l1 13h8l1-13"/><path d="M10 11v5M14 11v5"/></svg>`;
+    removeBtn.addEventListener("click", async () => {
+      const confirmed = await askConfirm({
+        title: "Remove workout?",
+        body: `"${w.exercise}" will be removed from today.`,
+        confirmLabel: "Remove",
+      });
+      if (!confirmed) return;
+      const idx = (new Date().getDay() + 6) % 7;
+      const updated = workoutPlan.workouts[String(idx)].filter((_, j) => j !== i);
+      workoutPlan.workouts[String(idx)] = updated;
+      saveSetting("workoutPlan", workoutPlan).catch(() => {});
+      renderTrainView();
+    });
+
+    const dateKey = isoDate(new Date());
+    const loggedCount = (recordedWorkouts[dateKey] ?? []).filter((e) => e.exercise === w.exercise).length;
+    const isDone = loggedCount >= w.sets;
+    if (isDone) {
+      const doneEl = document.createElement("span");
+      doneEl.className = "workout-done-badge";
+      doneEl.textContent = "Done";
+      rowEl.append(doneEl);
+    } else {
+      rowEl.append(playBtn, swapBtn, removeBtn);
+    }
+    li.append(toggle);
+    trainList.append(li);
+  }
+
+  const dateKeyNext = isoDate(new Date());
+  const nextIndex = workouts.findIndex((w) =>
+    (recordedWorkouts[dateKeyNext] ?? []).filter((e) => e.exercise === w.exercise).length < w.sets
+  );
+  setOpenTrainItem(nextIndex >= 0 ? String(nextIndex) : "");
+}
+
+// ── Swap modal ─────────────────────────────────────────────────────────────
+
+const swapModal = document.querySelector("#swap-modal");
+const swapSearch = document.querySelector("#swap-search");
+const swapListEl = document.querySelector("#swap-list");
+const swapConfirmBtn = document.querySelector("#swap-confirm");
+const swapTitle = document.querySelector("#swap-title");
+let swapTarget = null;
+let swapPending = null;
+
+function openSwapModal(dayIndex, workoutIndex = null) {
+  swapTarget = { dayIndex, workoutIndex };
+  swapTitle.textContent = workoutIndex === null ? "Add workout" : "Swap workout";
+  swapSearch.value = "";
+  swapPending = null;
+  swapConfirmBtn.hidden = true;
+  renderSwapList("");
+  swapModal.hidden = false;
+  swapSearch.focus();
+}
+
+function closeSwapModal() {
+  swapModal.hidden = true;
+  swapTarget = null;
+  swapPending = null;
+}
+
+function selectSwapExercise(exercise) {
+  const existing = swapTarget.workoutIndex !== null
+    ? workoutPlan.workouts[String(swapTarget.dayIndex)]?.[swapTarget.workoutIndex]
+    : null;
+  swapPending = isCardio(exercise)
+    ? { exercise, sets: 1, reps: existing?.reps ?? 20 }
+    : { exercise, sets: existing?.sets ?? 3, reps: existing?.reps ?? 10 };
+  renderSwapList(swapSearch.value);
+  swapConfirmBtn.hidden = false;
+}
+
+function renderSwapList(query) {
+  const split = SPLITS.find((s) => s.id === workoutPlan?.splitId);
+  const dayType = split?.schedule?.[swapTarget?.dayIndex] ?? "";
+  const current = workoutPlan?.workouts[String(swapTarget?.dayIndex)]?.map((w) => w.exercise) ?? [];
+  let exercises = exercisesForType(dayType).filter((e) => !current.includes(e));
+  const trimmed = query.trim();
+  if (trimmed) exercises = exercises.filter((e) => e.toLowerCase().includes(trimmed.toLowerCase()));
+
+  swapListEl.replaceChildren();
+
+  if (trimmed && !exercises.some((e) => e.toLowerCase() === trimmed.toLowerCase())) {
+    swapListEl.append(makeSwapItem(`Add "${trimmed}"`, trimmed, "exercise-item-custom"));
+  }
+
+  for (const name of exercises) {
+    swapListEl.append(makeSwapItem(name, name, ""));
+  }
+}
+
+function makeSwapItem(label, exercise, extraClass) {
+  const li = document.createElement("li");
+  const isSelected = swapPending?.exercise === exercise;
+
+  if (isSelected) {
+    const card = document.createElement("div");
+    card.className = "selected-exercise";
+    const head = document.createElement("div");
+    head.className = "selected-exercise-head";
+    const name = document.createElement("span");
+    name.className = "selected-exercise-name";
+    name.textContent = exercise;
+    head.append(name);
+    const controls = document.createElement("div");
+    controls.className = "selected-exercise-controls";
+    if (isCardio(exercise)) {
+      controls.append(makeStepper("Mins", swapPending.reps, 5, 180, (v) => { swapPending.reps = v; }));
+    } else {
+      controls.append(
+        makeStepper("Sets", swapPending.sets, 1, 10, (v) => { swapPending.sets = v; }),
+        makeStepper("Reps", swapPending.reps, 1, 50, (v) => { swapPending.reps = v; }),
+      );
+    }
+    card.append(head, controls);
+    li.append(card);
+  } else {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `exercise-item${extraClass ? " " + extraClass : ""}`;
+    btn.textContent = label;
+    btn.addEventListener("click", () => selectSwapExercise(exercise));
+    li.append(btn);
+  }
+  return li;
+}
+
+function doSwap() {
+  const { dayIndex, workoutIndex } = swapTarget;
+  const key = String(dayIndex);
+  if (workoutIndex === null) {
+    if (!workoutPlan.workouts[key]) workoutPlan.workouts[key] = [];
+    workoutPlan.workouts[key].push({ exercise: swapPending.exercise, sets: swapPending.sets, reps: swapPending.reps });
+  } else {
+    workoutPlan.workouts[key][workoutIndex] = { ...workoutPlan.workouts[key][workoutIndex], ...swapPending };
+  }
+  saveSetting("workoutPlan", workoutPlan).catch(() => {});
+  closeSwapModal();
+  renderTrainView();
+}
+
+swapSearch.addEventListener("input", () => renderSwapList(swapSearch.value));
+swapConfirmBtn.addEventListener("click", doSwap);
+swapModal.addEventListener("click", (e) => { if (e.target === swapModal) closeSwapModal(); });
+
+function setOpenTrainItem(id) {
+  trainList.dataset.openId = id || "";
+  trainList.querySelectorAll("li").forEach((item) => {
+    const open = Boolean(id) && item.dataset.id === id;
+    item.classList.toggle("is-open", open);
+    item.querySelector(".meal-toggle").setAttribute("aria-expanded", String(open));
+  });
+}
+
+function openAddWorkouts() {
+  const dayIndex = (new Date().getDay() + 6) % 7;
+  openSwapModal(dayIndex, null);
+}
+
+document.querySelector("#train-add-btn").addEventListener("click", openAddWorkouts);
+
+document.querySelector("#add-workouts-btn").addEventListener("click", openAddWorkouts);
+
+changePlanBtn.addEventListener("click", () => {
+  if (!workoutPlan) return;
+  const split = SPLITS.find((s) => s.id === workoutPlan.splitId);
+  if (!split) return;
+  trainHome.hidden = true;
+  trainActions.hidden = true;
+  openPlanBuilder(split, workoutPlan.workouts);
+});
+
+deletePlanBtn.addEventListener("click", async () => {
+  const confirmed = await askConfirm({
+    title: "Delete workout plan?",
+    body: "Your saved split and exercises will be removed.",
+    confirmLabel: "Delete",
+  });
+  if (!confirmed) return;
+  workoutPlan = null;
+  saveSetting("workoutPlan", null).catch(() => {});
+  renderTrainView();
+});
+
+function showSplitOptions() {
+  renderTrainView();
+}
+
+// ── Plan builder ───────────────────────────────────────────────────────────
+
+let exerciseDb = {};
+
+fetch("./exercises.json")
+  .then((r) => r.json())
+  .then((data) => { exerciseDb = data; })
+  .catch(() => { exerciseDb = {}; });
+
+function exercisesForType(type) {
+  if (type && type !== "Rest") {
+    const key = type.toLowerCase();
+    if (exerciseDb[key]) {
+      return [...new Set(exerciseDb[key].map((e) => e.name ?? e))].sort();
+    }
+  }
+  const all = Object.values(exerciseDb).flat();
+  return [...new Set(all.map((e) => e.name ?? e))].sort();
+}
+
+function calsPerRep(exercise) {
+  for (const list of Object.values(exerciseDb)) {
+    const found = list.find?.((e) => e.name === exercise);
+    if (found) return found.calsPerRep ?? 0;
+  }
+  return 0;
+}
+
+function isCardio(name) {
+  for (const list of Object.values(exerciseDb)) {
+    const found = list.find?.((e) => e.name === name);
+    if (found) return found.icon === "cardio";
+  }
+  return false;
+}
+
+const planBuilder = document.querySelector("#plan-builder");
+const planDayTabsEl = document.querySelector("#plan-day-tabs");
+const planDayBodyEl = document.querySelector(".plan-day-body");
+const planSearchEl = document.querySelector("#plan-search");
+const planSelectedEl = document.querySelector("#plan-selected");
+const planExerciseListEl = document.querySelector("#plan-exercise-list");
+
+let activeSplit = null;
+let planDayIndex = 0;
+let planWorkouts = [];
+
+function openPlanBuilder(split, existingWorkouts) {
+  activeSplit = split;
+  if (existingWorkouts) {
+    planWorkouts = Array.from({ length: 7 }, (_, i) => existingWorkouts[String(i)] ?? existingWorkouts[i] ?? []);
+  } else {
+    planWorkouts = Array.from({ length: 7 }, () => []);
+  }
+  planDayIndex = split.schedule ? Math.max(0, split.schedule.findIndex((d) => d !== "Rest")) : 0;
+  document.querySelector("#plan-title").textContent = split.label;
+  splitOptions.hidden = true;
+  planBuilder.hidden = false;
+  renderPlanDayTabs();
+  renderPlanDayContent();
+}
+
+function closePlanBuilder() {
+  planBuilder.hidden = true;
+  renderTrainView();
+}
+
+document.querySelector("#plan-back").addEventListener("click", closePlanBuilder);
+
+document.querySelector("#plan-go").addEventListener("click", () => {
+  // Firestore doesn't support arrays-of-arrays, so store workouts as an object
+  // keyed by day index string ("0"–"6").
+  const workoutsMap = {};
+  planWorkouts.forEach((exercises, i) => { workoutsMap[String(i)] = exercises; });
+  workoutPlan = {
+    splitId: activeSplit.id,
+    splitLabel: activeSplit.label,
+    workouts: workoutsMap,
+  };
+  saveSetting("workoutPlan", workoutPlan).catch(() => {});
+  showStatus("Workout plan saved.");
+  closePlanBuilder();
+  renderTrainView();
+});
+
+function renderPlanDayTabs() {
+  planDayTabsEl.replaceChildren();
+  WEEK_DAYS_SHORT.forEach((day, i) => {
+    const type = activeSplit.schedule ? activeSplit.schedule[i] : "Custom";
+    const isRest = type === "Rest";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "plan-day-tab";
+    btn.disabled = isRest;
+    if (i === planDayIndex) btn.setAttribute("aria-current", "true");
+    btn.innerHTML = `<span class="plan-day-short">${day}</span><span class="plan-day-type">${type}</span>`;
+    if (!isRest) {
+      btn.addEventListener("click", () => {
+        planDayIndex = i;
+        renderPlanDayTabs();
+        renderPlanDayContent();
+      });
+    }
+    planDayTabsEl.append(btn);
+  });
+}
+
+function renderPlanDayContent() {
+  planSearchEl.value = "";
+  renderSelectedWorkouts();
+  renderExerciseList("");
+}
+
+planSearchEl.addEventListener("input", () => renderExerciseList(planSearchEl.value));
+
+planSearchEl.addEventListener("keydown", (e) => {
+  if (e.key !== "Enter") return;
+  const trimmed = planSearchEl.value.trim();
+  if (!trimmed) return;
+  e.preventDefault();
+  const selected = new Set(planWorkouts[planDayIndex].map((w) => w.exercise));
+  if (selected.has(trimmed)) return;
+  planWorkouts[planDayIndex].push(isCardio(trimmed) ? { exercise: trimmed, sets: 1, reps: 20 } : { exercise: trimmed, sets: 3, reps: 10 });
+  planSearchEl.value = "";
+  renderSelectedWorkouts();
+  renderExerciseList("");
+});
+
+function renderExerciseList(query) {
+  const type = activeSplit.schedule ? activeSplit.schedule[planDayIndex] : "Custom";
+  const selected = new Set(planWorkouts[planDayIndex].map((w) => w.exercise));
+  let exercises = exercisesForType(type).filter((e) => !selected.has(e));
+  const trimmed = query.trim();
+  if (trimmed) exercises = exercises.filter((e) => e.toLowerCase().includes(trimmed.toLowerCase()));
+
+  planExerciseListEl.replaceChildren();
+
+  // Offer to add custom name when it doesn't match any suggestion exactly
+  if (trimmed && !selected.has(trimmed) && !exercises.some((e) => e.toLowerCase() === trimmed.toLowerCase())) {
+    const li = document.createElement("li");
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "exercise-item exercise-item-custom";
+    btn.textContent = `Add "${trimmed}"`;
+    btn.addEventListener("click", () => {
+      planWorkouts[planDayIndex].push(isCardio(trimmed) ? { exercise: trimmed, sets: 1, reps: 20 } : { exercise: trimmed, sets: 3, reps: 10 });
+      planSearchEl.value = "";
+      renderSelectedWorkouts();
+      renderExerciseList("");
+    });
+    li.append(btn);
+    planExerciseListEl.append(li);
+  }
+
+  for (const name of exercises) {
+    const li = document.createElement("li");
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "exercise-item";
+    btn.textContent = name;
+    btn.addEventListener("click", () => {
+      planWorkouts[planDayIndex].push(isCardio(name) ? { exercise: name, sets: 1, reps: 20 } : { exercise: name, sets: 3, reps: 10 });
+      renderSelectedWorkouts();
+      renderExerciseList(planSearchEl.value);
+    });
+    li.append(btn);
+    planExerciseListEl.append(li);
+  }
+}
+
+function makeStepper(label, initial, min, max, onChange) {
+  let value = initial;
+  const wrap = document.createElement("div");
+  wrap.className = "stepper";
+
+  const lbl = document.createElement("span");
+  lbl.className = "stepper-label";
+  lbl.textContent = label;
+
+  const dec = document.createElement("button");
+  dec.type = "button";
+  dec.className = "stepper-btn";
+  dec.textContent = "−";
+
+  const valEl = document.createElement("span");
+  valEl.className = "stepper-value";
+  valEl.textContent = String(value);
+
+  const inc = document.createElement("button");
+  inc.type = "button";
+  inc.className = "stepper-btn";
+  inc.textContent = "+";
+
+  dec.addEventListener("click", () => { if (value > min) { value--; valEl.textContent = String(value); onChange(value); } });
+  inc.addEventListener("click", () => { if (value < max) { value++; valEl.textContent = String(value); onChange(value); } });
+
+  wrap.append(lbl, dec, valEl, inc);
+  return wrap;
+}
+
+let workoutTimer = { index: null, elapsed: 0, running: false, intervalId: null, el: null, currentSet: 1, totalSets: 1, currentReps: 10, loggedSets: [], swapBtn: null, removeBtn: null, exercise: null };
+
+function formatTimer(seconds) {
+  const m = Math.floor(seconds / 60).toString().padStart(2, "0");
+  const s = (seconds % 60).toString().padStart(2, "0");
+  return `${m}:${s}`;
+}
+
+function startWorkoutTimer(index, el, totalSets, defaultReps, exercise = "") {
+  if (workoutTimer.intervalId) clearInterval(workoutTimer.intervalId);
+  if (workoutTimer.index !== index) {
+    workoutTimer.elapsed = 0;
+    workoutTimer.currentSet = 1;
+    workoutTimer.currentReps = defaultReps;
+    workoutTimer.totalSets = totalSets;
+    workoutTimer.exercise = exercise;
+  }
+  workoutTimer.index = index;
+  workoutTimer.el = el;
+  workoutTimer.running = true;
+  buildTimerUI(el);
+  workoutTimer.intervalId = setInterval(() => {
+    workoutTimer.elapsed++;
+    const clock = workoutTimer.el?.querySelector(".timer-clock");
+    if (clock) clock.textContent = formatTimer(workoutTimer.elapsed);
+  }, 1000);
+}
+
+function buildTimerUI(el) {
+  el.replaceChildren();
+
+  const clock = document.createElement("span");
+  clock.className = "timer-clock";
+  clock.style.cssText = "font-size:1.3rem;font-weight:700;color:var(--forest);font-variant-numeric:tabular-nums;letter-spacing:0.08em;";
+  clock.textContent = formatTimer(workoutTimer.elapsed);
+
+  if (isCardio(workoutTimer.exercise ?? "")) {
+    clock.style.marginLeft = "auto";
+    el.append(clock);
+    return;
+  }
+
+  const setLabel = document.createElement("span");
+  setLabel.className = "timer-set-label";
+  setLabel.textContent = `Set ${workoutTimer.currentSet}/${workoutTimer.totalSets}`;
+
+  const repsWrap = document.createElement("div");
+  repsWrap.className = "timer-reps";
+
+  const decBtn = document.createElement("button");
+  decBtn.type = "button";
+  decBtn.className = "stepper-btn";
+  decBtn.textContent = "−";
+
+  const repsVal = document.createElement("span");
+  repsVal.className = "stepper-value";
+  repsVal.textContent = String(workoutTimer.currentReps);
+
+  const repsLabel = document.createElement("span");
+  repsLabel.className = "timer-reps-label";
+  repsLabel.textContent = "reps";
+
+  const incBtn = document.createElement("button");
+  incBtn.type = "button";
+  incBtn.className = "stepper-btn";
+  incBtn.textContent = "+";
+
+  decBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (workoutTimer.currentReps > 1) { workoutTimer.currentReps--; repsVal.textContent = String(workoutTimer.currentReps); }
+  });
+  incBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    workoutTimer.currentReps++;
+    repsVal.textContent = String(workoutTimer.currentReps);
+  });
+
+  repsWrap.append(decBtn, repsVal, repsLabel, incBtn);
+  el.append(setLabel, repsWrap, clock);
+}
+
+function pauseWorkoutTimer() {
+  if (workoutTimer.intervalId) clearInterval(workoutTimer.intervalId);
+  workoutTimer.running = false;
+  workoutTimer.intervalId = null;
+}
+
+function clearWorkoutTimer() {
+  pauseWorkoutTimer();
+  workoutTimer = { index: null, elapsed: 0, running: false, intervalId: null, el: null, currentSet: 1, totalSets: 1, currentReps: 10, loggedSets: [], swapBtn: null, removeBtn: null, exercise: null };
+}
+
+let workoutDrag = null;
+
+function startWorkoutDrag(event, index, handleEl) {
+  if (event.button > 0) return;
+  event.preventDefault();
+  const sourceEl = handleEl.closest(".selected-exercise");
+  const rect = sourceEl.getBoundingClientRect();
+
+  // Placeholder holds the gap in the list while the card floats
+  const placeholder = document.createElement("div");
+  placeholder.className = "drag-placeholder";
+  placeholder.style.height = `${rect.height}px`;
+  planSelectedEl.insertBefore(placeholder, sourceEl);
+  sourceEl.remove();
+
+  // Float the card fixed over its original position, follow the finger
+  sourceEl.style.cssText = `
+    position: fixed;
+    left: ${rect.left}px;
+    top: ${rect.top}px;
+    width: ${rect.width}px;
+    z-index: 100;
+    margin: 0;
+    pointer-events: none;
+    box-shadow: 0 8px 28px rgba(0,0,0,0.28);
+    opacity: 0.96;
+  `;
+  document.body.append(sourceEl);
+
+  handleEl.setPointerCapture(event.pointerId);
+  workoutDrag = {
+    pointerId: event.pointerId,
+    index,
+    sourceEl,
+    handleEl,
+    placeholder,
+    offsetY: event.clientY - rect.top,
+  };
+
+  handleEl.addEventListener("pointermove", onWorkoutMove);
+  handleEl.addEventListener("pointerup", onWorkoutUp);
+  handleEl.addEventListener("pointercancel", onWorkoutCancel);
+}
+
+function onWorkoutMove(event) {
+  if (!workoutDrag || event.pointerId !== workoutDrag.pointerId) return;
+  const { sourceEl, placeholder, offsetY } = workoutDrag;
+
+  // Track the finger
+  sourceEl.style.top = `${event.clientY - offsetY}px`;
+
+  // Find which card is under the finger (sourceEl is pointer-events:none so it's skipped)
+  const el = document.elementFromPoint(event.clientX, event.clientY);
+  const target = el?.closest(".selected-exercise");
+  if (!target) return;
+
+  const rect = target.getBoundingClientRect();
+  const before = event.clientY < rect.top + rect.height / 2;
+
+  // Skip if placeholder is already in the right spot
+  if (before && placeholder.nextSibling === target) return;
+  if (!before && target.nextSibling === placeholder) return;
+
+  const cards = [...planSelectedEl.querySelectorAll(".selected-exercise")];
+
+  // Cancel any in-flight transforms so getBoundingClientRect gives the natural
+  // layout position, not a mid-animation visual position.
+  cards.forEach((c) => { c.style.transition = "none"; c.style.transform = ""; });
+  void planSelectedEl.offsetHeight; // commit cleared styles synchronously (force layout)
+
+  // FIRST: snapshot natural positions after clearing transforms
+  const firstTops = cards.map((c) => c.getBoundingClientRect().top);
+
+  // Move placeholder — browser reflows lazily, picked up by next getBoundingClientRect
+  if (before) {
+    target.before(placeholder);
+  } else {
+    target.after(placeholder);
+  }
+
+  // INVERT: snap each card back to its pre-move position
+  cards.forEach((c, i) => {
+    const delta = firstTops[i] - c.getBoundingClientRect().top;
+    if (Math.abs(delta) < 1) return;
+    c.style.transform = `translateY(${delta}px)`;
+  });
+  void planSelectedEl.offsetHeight; // commit inverted transforms before animation starts
+
+  // PLAY: animate each card from the inverted position to its natural position
+  requestAnimationFrame(() => {
+    cards.forEach((c) => {
+      c.style.transition = "transform 0.15s ease";
+      c.style.transform = "";
+    });
+  });
+}
+
+function onWorkoutUp(event) {
+  if (!workoutDrag || event.pointerId !== workoutDrag.pointerId) return;
+  const { index, placeholder } = workoutDrag;
+
+  // Count actual cards before the placeholder to find the insertion index
+  let insertAt = 0;
+  for (const child of planSelectedEl.children) {
+    if (child === placeholder) break;
+    if (child.classList.contains("selected-exercise")) insertAt++;
+  }
+
+  endWorkoutDrag();
+
+  if (insertAt !== index) {
+    const workouts = planWorkouts[planDayIndex];
+    const [item] = workouts.splice(index, 1);
+    workouts.splice(index < insertAt ? insertAt - 1 : insertAt, 0, item);
+  }
+  renderSelectedWorkouts();
+}
+
+function onWorkoutCancel(event) {
+  if (!workoutDrag || event.pointerId !== workoutDrag.pointerId) return;
+  endWorkoutDrag();
+  renderSelectedWorkouts();
+}
+
+function endWorkoutDrag() {
+  if (!workoutDrag) return;
+  const { sourceEl, placeholder, handleEl } = workoutDrag;
+  placeholder.remove();
+  if (document.body.contains(sourceEl)) sourceEl.remove();
+  // Clear any residual FLIP transforms on remaining cards
+  planSelectedEl.querySelectorAll(".selected-exercise").forEach((c) => {
+    c.style.transition = "";
+    c.style.transform = "";
+  });
+  handleEl.removeEventListener("pointermove", onWorkoutMove);
+  handleEl.removeEventListener("pointerup", onWorkoutUp);
+  handleEl.removeEventListener("pointercancel", onWorkoutCancel);
+  workoutDrag = null;
+}
+
+function renderSelectedWorkouts() {
+  planSelectedEl.replaceChildren();
+  const workouts = planWorkouts[planDayIndex];
+  for (let i = 0; i < workouts.length; i++) {
+    const w = workouts[i];
+    const card = document.createElement("div");
+    card.className = "selected-exercise";
+
+    const head = document.createElement("div");
+    head.className = "selected-exercise-head";
+
+    const handle = document.createElement("button");
+    handle.type = "button";
+    handle.className = "drag-handle";
+    handle.setAttribute("aria-label", "Drag to reorder");
+    handle.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6h.01M8 12h.01M8 18h.01M16 6h.01M16 12h.01M16 18h.01"/></svg>`;
+    const idx = i;
+    handle.addEventListener("pointerdown", (e) => startWorkoutDrag(e, idx, handle));
+
+    const name = document.createElement("span");
+    name.className = "selected-exercise-name";
+    name.textContent = w.exercise;
+
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "icon-btn selected-exercise-remove";
+    removeBtn.setAttribute("aria-label", `Remove ${w.exercise}`);
+    removeBtn.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>`;
+    removeBtn.addEventListener("click", () => {
+      planWorkouts[planDayIndex].splice(idx, 1);
+      renderSelectedWorkouts();
+      renderExerciseList(planSearchEl.value);
+    });
+
+    head.append(handle, name, removeBtn);
+
+    const controls = document.createElement("div");
+    controls.className = "selected-exercise-controls";
+    if (isCardio(w.exercise)) {
+      planWorkouts[planDayIndex][idx].sets = 1;
+      controls.append(makeStepper("Mins", w.reps, 5, 180, (v) => { planWorkouts[planDayIndex][idx].reps = v; }));
+    } else {
+      controls.append(
+        makeStepper("Sets", w.sets, 1, 10, (v) => { planWorkouts[planDayIndex][idx].sets = v; }),
+        makeStepper("Reps", w.reps, 1, 50, (v) => { planWorkouts[planDayIndex][idx].reps = v; }),
+      );
+    }
+
+    card.append(head, controls);
+    planSelectedEl.append(card);
+  }
+}
 
 const TITLES = {
   home: "Home",
@@ -1142,7 +2207,8 @@ const menuBackdrop = document.querySelector("#menu-backdrop");
 
 // The bottom bar shows the top pages of the list set in Settings; every page stays in the side menu.
 const tabBar = document.querySelector(".tab-bar");
-const navList = document.querySelector("#nav-list");
+const navPreview = document.querySelector("#nav-preview");
+const navPool    = document.querySelector("#nav-pool");
 let navOrder = [...DEFAULT_ORDER];
 let currentTab = "home";
 
@@ -1239,113 +2305,150 @@ tabBar.addEventListener("click", (event) => {
   if (suppressTabClick) event.stopPropagation();
 }, true);
 
-/** The draggable list of every page. The top NAV_SIZE rows are highlighted: they are in the bar. */
-function renderNavList() {
-  navList.replaceChildren(...navOrder.map((id) => {
-    const page = PAGES.find((item) => item.id === id);
-    const item = document.createElement("li");
-    item.className = "nav-item";
-    item.dataset.id = id;
-    const name = document.createElement("span");
-    name.textContent = page.label;
-    if (id === FIXED_FIRST) {
-      // Home can't be moved, and nothing can be dropped above it.
-      item.classList.add("is-fixed");
-      const lock = document.createElement("span");
-      lock.className = "nav-lock";
-      lock.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg><span class="sr-only">Fixed in the first position</span>';
-      item.append(lock, name);
-      return item;
-    }
-    const handle = document.createElement("button");
-    handle.type = "button";
-    handle.className = "nav-handle";
-    handle.setAttribute("aria-label", `Move ${page.label}. Use the up and down arrow keys, or drag.`);
-    handle.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 8h14M5 12h14M5 16h14"/></svg>';
-    item.append(handle, name);
-    return item;
-  }));
-  markShownItems();
+// ── Navbar customizer ─────────────────────────────────────────────────────────
+// The settings panel shows a mini replica of the bottom tab bar (navPreview)
+// and a pool of pages not currently in the bar (navPool). Items can be dragged
+// from the pool into a nav slot, or between nav slots, to rearrange the bar.
+
+function renderNavPreview() {
+  navPreview.replaceChildren(
+    ...navOrder.slice(0, NAV_SIZE).map((id, index) => {
+      const page = PAGES.find((p) => p.id === id);
+      const slot = document.createElement("div");
+      slot.className = "nav-slot";
+      slot.dataset.orderIndex = index;
+      slot.dataset.id = id;
+      if (id === FIXED_FIRST) {
+        slot.classList.add("is-fixed");
+        slot.innerHTML = `
+          <span class="nav-slot-lock" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>
+          </span>
+          <svg viewBox="0 0 24 24" aria-hidden="true">${page.icon}</svg>
+          <span>${page.label}</span>`;
+      } else {
+        slot.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${page.icon}</svg><span>${page.label}</span>`;
+        slot.addEventListener("pointerdown", (e) => startNavDrag(e, index));
+      }
+      return slot;
+    }),
+  );
 }
 
-function markShownItems() {
-  [...navList.children].forEach((item, index) => {
-    item.classList.toggle("is-shown", index < NAV_SIZE);
-  });
+function renderNavPool() {
+  const available = navOrder.slice(NAV_SIZE);
+  navPool.hidden = available.length === 0;
+  navPool.replaceChildren(
+    ...available.map((id, i) => {
+      const page = PAGES.find((p) => p.id === id);
+      const item = document.createElement("div");
+      item.className = "nav-pool-item";
+      item.dataset.orderIndex = NAV_SIZE + i;
+      item.dataset.id = id;
+      item.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${page.icon}</svg><span>${page.label}</span>`;
+      item.addEventListener("pointerdown", (e) => startNavDrag(e, NAV_SIZE + i));
+      return item;
+    }),
+  );
+}
+
+function renderNavCustomizer() {
+  renderNavPreview();
+  renderNavPool();
 }
 
 function saveNavOrder(order) {
   navOrder = order;
   renderTabBar();
-  renderNavList();
-  saveSetting("navTabs", navOrder).catch(() => {});
+  renderNavCustomizer();
+  saveNavTabsDebounced(navOrder);
 }
 
-// Dragging: the grabbed row follows the pointer and the rows it passes slide out of its way.
-// The DOM order only changes on drop, so every row keeps a fixed slot while the drag lasts.
-let drag = null;
+// ── Navbar drag — pointer-capture so touch and mouse both work ─────────────────
+// Both nav slots (non-Home) and pool items are drag sources.
+// Only nav slots (non-Home) are drop targets.
+// On drop, the source and target positions in navOrder are swapped.
 
-navList.addEventListener("pointerdown", (event) => {
-  const handle = event.target.closest(".nav-handle");
-  if (!handle || event.button > 0) return;
+let navDrag = null;
+
+function startNavDrag(event, orderIndex) {
+  if (event.button > 0) return;
   event.preventDefault();
-  navList.setPointerCapture(event.pointerId);
-  const items = [...navList.children];
-  const item = handle.closest(".nav-item");
-  const startIndex = items.indexOf(item);
-  // One slot is a row's height plus the gap between rows.
-  const step = items.length > 1
-    ? items[1].getBoundingClientRect().top - items[0].getBoundingClientRect().top
-    : item.getBoundingClientRect().height;
-  item.classList.add("is-dragging");
-  drag = { item, items, startIndex, target: startIndex, step, startY: event.clientY, pointerId: event.pointerId };
-});
+  const sourceEl = event.currentTarget;
+  const page = PAGES.find((p) => p.id === navOrder[orderIndex]);
+  const rect = sourceEl.getBoundingClientRect();
 
-navList.addEventListener("pointermove", (event) => {
-  if (!drag || event.pointerId !== drag.pointerId) return;
-  const { item, items, startIndex, step } = drag;
-  const last = items.length - 1;
-  // Slot 0 belongs to Home, so a dragged row can go no higher than slot 1.
-  const offset = Math.min(Math.max(event.clientY - drag.startY, -(startIndex - 1) * step), (last - startIndex) * step);
-  item.style.transform = `translateY(${offset}px) scale(1.02)`;
-  drag.target = Math.min(Math.max(Math.round(startIndex + offset / step), 1), last);
+  const ghost = document.createElement("div");
+  ghost.className = "nav-drag-ghost";
+  ghost.style.width = `${rect.width}px`;
+  ghost.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${page.icon}</svg><span>${page.label}</span>`;
+  document.body.append(ghost);
+  placeGhost(ghost, event.clientX, event.clientY);
 
-  items.forEach((other, index) => {
-    if (other === item) return;
-    let slot = index;
-    if (startIndex < drag.target && index > startIndex && index <= drag.target) slot = index - 1;
-    if (startIndex > drag.target && index >= drag.target && index < startIndex) slot = index + 1;
-    other.style.transform = slot === index ? "" : `translateY(${(slot - index) * step}px)`;
-    other.classList.toggle("is-shown", slot < NAV_SIZE);
-  });
-  item.classList.toggle("is-shown", drag.target < NAV_SIZE);
-});
+  sourceEl.classList.add("is-dragging");
+  sourceEl.setPointerCapture(event.pointerId);
+  navDrag = { pointerId: event.pointerId, orderIndex, ghost, sourceEl, target: null };
 
-function endDrag(event, save) {
-  if (!drag || event.pointerId !== drag.pointerId) return;
-  const { startIndex, target } = drag;
-  drag = null;
-  if (save && target !== startIndex) saveNavOrder(moveItem(navOrder, startIndex, target));
-  else renderNavList();
+  sourceEl.addEventListener("pointermove", onNavMove);
+  sourceEl.addEventListener("pointerup", onNavUp);
+  sourceEl.addEventListener("pointercancel", onNavCancel);
 }
 
-navList.addEventListener("pointerup", (event) => endDrag(event, true));
-navList.addEventListener("pointercancel", (event) => endDrag(event, false));
+function placeGhost(ghost, x, y) {
+  ghost.style.transform = `translate(calc(${x}px - 50%), calc(${y}px - 50%))`;
+}
 
-navList.addEventListener("keydown", (event) => {
-  const handle = event.target.closest(".nav-handle");
-  if (!handle || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
-  event.preventDefault();
-  const id = handle.closest(".nav-item").dataset.id;
-  const from = navOrder.indexOf(id);
-  const to = from + (event.key === "ArrowUp" ? -1 : 1);
-  if (to < 1 || to >= navOrder.length) return;
-  saveNavOrder(moveItem(navOrder, from, to));
-  navList.querySelector(`[data-id="${id}"] .nav-handle`).focus();
-});
+function onNavMove(event) {
+  if (!navDrag || event.pointerId !== navDrag.pointerId) return;
+  placeGhost(navDrag.ghost, event.clientX, event.clientY);
+
+  // Hide ghost so elementFromPoint sees the element underneath.
+  navDrag.ghost.style.visibility = "hidden";
+  const el = document.elementFromPoint(event.clientX, event.clientY);
+  navDrag.ghost.style.visibility = "";
+
+  const slot = el?.closest(".nav-slot:not(.is-fixed)");
+  document.querySelectorAll(".nav-slot").forEach((s) => s.classList.remove("is-target"));
+  if (slot) {
+    slot.classList.add("is-target");
+    navDrag.target = parseInt(slot.dataset.orderIndex, 10);
+  } else {
+    navDrag.target = null;
+  }
+}
+
+function onNavUp(event) {
+  if (!navDrag || event.pointerId !== navDrag.pointerId) return;
+  const { orderIndex, target } = navDrag;
+  endNavDrag();
+  if (target !== null && target !== orderIndex) {
+    const next = [...navOrder];
+    [next[orderIndex], next[target]] = [next[target], next[orderIndex]];
+    saveNavOrder(next);
+  } else {
+    renderNavCustomizer();
+  }
+}
+
+function onNavCancel(event) {
+  if (!navDrag || event.pointerId !== navDrag.pointerId) return;
+  endNavDrag();
+  renderNavCustomizer();
+}
+
+function endNavDrag() {
+  if (!navDrag) return;
+  navDrag.ghost.remove();
+  navDrag.sourceEl.classList.remove("is-dragging");
+  document.querySelectorAll(".nav-slot").forEach((s) => s.classList.remove("is-target"));
+  navDrag.sourceEl.removeEventListener("pointermove", onNavMove);
+  navDrag.sourceEl.removeEventListener("pointerup", onNavUp);
+  navDrag.sourceEl.removeEventListener("pointercancel", onNavCancel);
+  navDrag = null;
+}
 
 renderTabBar();
-renderNavList();
+renderNavCustomizer();
 
 /** A row of options with a highlight that slides to the choice and follows a dragging finger. */
 function initSegmented(root, onChange) {
@@ -1446,6 +2549,15 @@ function initSegmented(root, onChange) {
 // Medium is the app's normal size.
 const TEXT_SIZES = ["large", "medium", "small"];
 
+function debounce(fn, ms) {
+  let timer;
+  return (...args) => { clearTimeout(timer); timer = setTimeout(() => fn(...args), ms); };
+}
+
+const saveTextSizeDebounced = debounce((v) => saveSetting("textSize", v).catch(() => {}), 2000);
+const saveThemeDebounced    = debounce((v) => saveSetting("theme", v).catch(() => {}), 2000);
+const saveNavTabsDebounced  = debounce((v) => saveSetting("navTabs", v).catch(() => {}), 2000);
+
 function setTextSize(size) {
   const value = TEXT_SIZES.includes(size) ? size : "medium";
   if (value === "medium") delete document.documentElement.dataset.textSize;
@@ -1460,14 +2572,20 @@ function setTextSize(size) {
 
 const textSizeControl = initSegmented(document.querySelector("#text-size"), (value) => {
   setTextSize(value);
-  saveSetting("textSize", value).catch(() => {});
+  saveTextSizeDebounced(value);
 });
 
 function applyTextSize(size, animate = false) {
   textSizeControl.select(setTextSize(size), animate);
 }
 
-document.querySelector("#reset-settings").addEventListener("click", () => {
+document.querySelector("#reset-settings").addEventListener("click", async () => {
+  const confirmed = await askConfirm({
+    title: "Reset settings?",
+    body: "Theme, text size, and tab order will be restored to their defaults.",
+    confirmLabel: "Reset",
+  });
+  if (!confirmed) return;
   applyTheme(false);
   saveSetting("theme", "light").catch(() => {});
   applyTextSize("medium", true);
@@ -1476,13 +2594,105 @@ document.querySelector("#reset-settings").addEventListener("click", () => {
   showStatus("Settings reset.");
 });
 
-// Protein chart: required protein (yellow) against actual intake (blue), by day for this
-// month or this week.
+// Charts share a month/week range. Daily macros stacks protein, carbs, and fat (grams)
+// for each day. Protein intake draws required protein (yellow) against actual intake (blue).
 const SVG_NS = "http://www.w3.org/2000/svg";
+const MACROS = [
+  { key: "protein", label: "Protein", color: "#66b1ff" },
+  { key: "carbs", label: "Carbs", color: "#a476f3" },
+  { key: "fat", label: "Fat", color: "#71cea8" },
+];
+const bmiChartRoot = document.querySelector("#bmi-chart");
+const bmiChartRange = document.querySelector("#bmi-chart-range");
+const macrosChartRoot = document.querySelector("#macros-chart");
+const macrosChartRange = document.querySelector("#macros-chart-range");
 const chartRoot = document.querySelector("#protein-chart");
 const chartRange = document.querySelector("#chart-range");
 let chartView = "month";
 let chartWidth = 0;
+
+function chartDays(weekly) {
+  const now = new Date();
+  const days = weekly ? weekDays(now) : monthDays(now);
+  const rangeText = weekly
+    ? days.map((day) => day.toLocaleDateString(undefined, { month: "short", day: "numeric" }))
+      .filter((_, index) => index === 0 || index === days.length - 1).join(" – ")
+    : now.toLocaleDateString(undefined, { month: "long", year: "numeric" });
+  return { now, days, rangeText, today: startOfDay(now) };
+}
+
+function renderDailyMacrosChart() {
+  const now = new Date();
+  const today = startOfDay(now);
+  const days = lastNDays(7, now);
+  const rangeText = days[0].toLocaleDateString(undefined, { month: "short", day: "numeric" }) +
+    " – " + days[days.length - 1].toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  const mealsByDay = groupMealsByDay();
+  const series = days.map((day) => {
+    if (day > today) return null;
+    const meals = mealsByDay.get(mealDay(day)) ?? [];
+    return MACROS.map((macro) => roundMacro(
+      meals.reduce((total, meal) => total + (Number(meal[macro.key]) || 0), 0),
+    ));
+  });
+  macrosChartRange.textContent = `${rangeText} · by day, in grams`;
+
+  const width = Math.max(macrosChartRoot.clientWidth, 280);
+  const height = 260;
+  const box = { left: 40, top: 14, width: width - 54, height: height - 46 };
+  const peak = Math.max(0, ...series.map((segments) => (
+    segments ? segments.reduce((total, value) => total + value, 0) : 0
+  )));
+  const max = niceMax(peak);
+  const svg = svgElement("svg", {
+    viewBox: `0 0 ${width} ${height}`,
+    width,
+    height,
+    class: "chart-svg",
+    role: "img",
+    "aria-label": `Stacked bar chart of protein, carbs, and fat by day, ${rangeText}.`,
+  });
+
+  for (const tick of yTicks(max)) {
+    const y = box.top + box.height - (tick / max) * box.height;
+    svg.append(svgElement("line", { x1: box.left, x2: box.left + box.width, y1: y, y2: y, class: "chart-grid" }));
+    const label = svgElement("text", { x: box.left - 8, y: y + 4, "text-anchor": "end", class: "chart-label" });
+    label.textContent = String(tick);
+    svg.append(label);
+  }
+
+  const bars = stackedBars(series, box, max, 10);
+  days.forEach((day, index) => {
+    const label = svgElement("text", {
+      x: bars[index].x + bars[index].width / 2,
+      y: height - 12,
+      "text-anchor": "middle",
+      class: "chart-label",
+    });
+    label.textContent = `${day.toLocaleDateString(undefined, { weekday: "short" })} ${day.getDate()}`;
+    svg.append(label);
+  });
+
+  bars.forEach((bar, index) => {
+    if (bar.total === null) return;
+    const dayLabel = days[index].toLocaleDateString(undefined, { month: "short", day: "numeric" });
+    bar.segments.forEach((segment, segmentIndex) => {
+      if (segment.height <= 0) return;
+      const rect = svgElement("rect", {
+        x: bar.x,
+        y: segment.y,
+        width: bar.width,
+        height: segment.height,
+        fill: MACROS[segmentIndex].color,
+      });
+      const title = svgElement("title");
+      title.textContent = `${dayLabel}: ${MACROS[segmentIndex].label} ${segment.value} g`;
+      rect.append(title);
+      svg.append(rect);
+    });
+  });
+  macrosChartRoot.replaceChildren(svg);
+}
 
 function svgElement(name, attributes = {}) {
   const element = document.createElementNS(SVG_NS, name);
@@ -1491,25 +2701,22 @@ function svgElement(name, attributes = {}) {
 }
 
 function renderProteinChart() {
-  const now = new Date();
   const weekly = chartView === "week";
-  const days = weekly ? weekDays(now) : monthDays(now);
+  const now = new Date();
+  const today = startOfDay(now);
+  const days = lastNDays(weekly ? 7 : 30, now);
+  const rangeText = days[0].toLocaleDateString(undefined, { month: "short", day: "numeric" }) +
+    " – " + days[days.length - 1].toLocaleDateString(undefined, { month: "short", day: "numeric" });
   // Required: the protein goal in effect that day, or nothing before macros are calculated.
   const required = days.map((day) => goalsForDay(day)?.protein ?? null);
   // Actual: the protein in that day's logged meals. Days still to come have no point.
   const mealsByDay = groupMealsByDay();
-  const today = startOfDay(now);
   const actual = days.map((day) => {
     if (day > today) return null;
     const meals = mealsByDay.get(mealDay(day)) ?? [];
     return roundMacro(meals.reduce((total, meal) => total + (Number(meal.protein) || 0), 0));
   });
   document.querySelector("#chart-note").hidden = required.some((value) => value !== null);
-
-  const rangeText = weekly
-    ? days.map((day) => day.toLocaleDateString(undefined, { month: "short", day: "numeric" }))
-      .filter((_, index) => index === 0 || index === days.length - 1).join(" – ")
-    : now.toLocaleDateString(undefined, { month: "long", year: "numeric" });
   chartRange.textContent = `${rangeText} · by day, in grams`;
 
   // Draw at the real width so one unit is one pixel and the text stays a readable size.
@@ -1539,8 +2746,8 @@ function renderProteinChart() {
   const actualPoints = linePoints(actual, box, max);
 
   days.forEach((day, index) => {
-    // A week labels every day; a month labels the 1st and every fifth day.
-    if (!weekly && day.getDate() !== 1 && day.getDate() % 5 !== 0) return;
+    // Weekly: label every day. Monthly (30d): label every 5th index.
+    if (!weekly && index % 5 !== 0 && index !== days.length - 1) return;
     const label = svgElement("text", {
       x: actualPoints[index].x,
       y: height - 12,
@@ -1549,26 +2756,108 @@ function renderProteinChart() {
     });
     label.textContent = weekly
       ? `${day.toLocaleDateString(undefined, { weekday: "short" })} ${day.getDate()}`
-      : String(day.getDate());
+      : day.toLocaleDateString(undefined, { month: "short", day: "numeric" });
     svg.append(label);
   });
 
   svg.append(svgElement("path", { d: pathFor(requiredPoints), class: "chart-line chart-required" }));
   svg.append(svgElement("path", { d: pathFor(actualPoints), class: "chart-line chart-actual" }));
-  for (const point of actualPoints) {
-    if (point.y === null) continue;
-    svg.append(svgElement("circle", { cx: point.x, cy: point.y, r: weekly ? 4.5 : 3, class: "chart-dot" }));
-  }
   chartRoot.replaceChildren(svg);
+}
+
+function renderBmiChart() {
+  const weekly = chartView === "week";
+  const now = new Date();
+  const today = startOfDay(now);
+  const days = lastNDays(weekly ? 7 : 30, now);
+  const rangeText = days[0].toLocaleDateString(undefined, { month: "short", day: "numeric" }) +
+    " – " + days[days.length - 1].toLocaleDateString(undefined, { month: "short", day: "numeric" });
+
+  // Build a lookup of ISO date → BMI from history entries (sorted desc by date).
+  const bmiByDate = new Map();
+  for (const entry of allHistory) {
+    const key = mealDay(entry.createdAt);
+    if (!bmiByDate.has(key) && entry.profile?.heightCm && entry.profile?.weightKg) {
+      const heightM = entry.profile.heightCm / 100;
+      bmiByDate.set(key, Math.round((entry.profile.weightKg / (heightM * heightM)) * 10) / 10);
+    }
+  }
+
+  // For each day carry forward the most recent entry on or before that day.
+  const sortedKeys = [...bmiByDate.keys()].sort();
+  const actual = days.map((day) => {
+    if (day > today) return null;
+    const key = mealDay(day);
+    const nearest = sortedKeys.filter((k) => k <= key).at(-1);
+    return nearest != null ? bmiByDate.get(nearest) : null;
+  });
+
+  const hasData = actual.some((v) => v !== null);
+  document.querySelector("#bmi-chart-note").hidden = hasData;
+  bmiChartRange.textContent = `${rangeText} · monthly trend`;
+
+  const IDEAL_BMI = 22;
+  const ideal = days.map(() => IDEAL_BMI);
+
+  const width = Math.max(bmiChartRoot.clientWidth, 280);
+  const height = 260;
+  const box = { left: 40, top: 14, width: width - 54, height: height - 46 };
+  const max = niceMax(Math.max(IDEAL_BMI, ...actual.filter((v) => v !== null)), 5);
+  const svg = svgElement("svg", {
+    viewBox: `0 0 ${width} ${height}`,
+    width,
+    height,
+    class: "chart-svg",
+    role: "img",
+    "aria-label": `Line chart of BMI trend for ${rangeText}.`,
+  });
+
+  for (const tick of yTicks(max)) {
+    const y = box.top + box.height - (tick / max) * box.height;
+    svg.append(svgElement("line", { x1: box.left, x2: box.left + box.width, y1: y, y2: y, class: "chart-grid" }));
+    const label = svgElement("text", { x: box.left - 8, y: y + 4, "text-anchor": "end", class: "chart-label" });
+    label.textContent = String(tick);
+    svg.append(label);
+  }
+
+  const idealPoints = linePoints(ideal, box, max);
+  const actualPoints = linePoints(actual, box, max);
+
+  days.forEach((day, index) => {
+    if (!weekly && index % 5 !== 0 && index !== days.length - 1) return;
+    if (weekly && index !== 0 && index !== days.length - 1 && index % 2 !== 0) return;
+    const label = svgElement("text", {
+      x: actualPoints[index].x,
+      y: height - 12,
+      "text-anchor": "middle",
+      class: "chart-label",
+    });
+    label.textContent = weekly
+      ? `${day.toLocaleDateString(undefined, { weekday: "short" })} ${day.getDate()}`
+      : day.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+    svg.append(label);
+  });
+
+  svg.append(svgElement("path", { d: pathFor(idealPoints), class: "chart-line chart-bmi-ideal" }));
+  svg.append(svgElement("path", { d: pathFor(actualPoints), class: "chart-line chart-bmi-actual" }));
+  bmiChartRoot.replaceChildren(svg);
+}
+
+function renderCharts() {
+  renderBmiChart();
+  renderDailyMacrosChart();
+  renderProteinChart();
 }
 
 initSegmented(document.querySelector("#chart-view"), (value) => {
   chartView = value;
-  renderProteinChart();
+  renderCharts();
 });
 
 // Redraw when the width changes, and when the page first becomes visible.
 if (typeof ResizeObserver === "function") {
+  new ResizeObserver(renderBmiChart).observe(bmiChartRoot);
+  new ResizeObserver(renderDailyMacrosChart).observe(macrosChartRoot);
   new ResizeObserver(() => {
     if (chartRoot.clientWidth > 0 && chartRoot.clientWidth !== chartWidth) renderProteinChart();
   }).observe(chartRoot);
@@ -1583,8 +2872,8 @@ function showTab(name, day) {
     view.hidden = view.dataset.view !== name;
   });
   appScroll.scrollTo(0, 0);
-  if (name === "home") updateBackupReminder();
-  if (name === "charts") renderProteinChart();
+
+  if (name === "charts") renderCharts();
   if (name === "calendar") openCalendar();
   if (name === "diet-history") showDietDay(day ?? new Date());
   document.querySelectorAll("[data-tab]").forEach((button) => {
@@ -1628,9 +2917,17 @@ window.addEventListener("pagehide", showSavedResults);
 // scrolling away like before, it is moved up by the scroll distance. A pull past the top gives
 // a negative scroll position, which is ignored, so the header stays put while the page bounces.
 function followScroll() {
-  const span = appHeader.offsetTop + appHeader.offsetHeight;
+  const gap = parseFloat(getComputedStyle(appHeader).marginBottom) || 0;
+  const span = appHeader.offsetTop + appHeader.offsetHeight + gap;
   const moved = Math.min(Math.max(appScroll.scrollTop, 0), span);
   appHeader.style.transform = moved ? `translateY(${-moved}px)` : "";
+  // The year card (calendar tab) starts right below the header, like any other panel, and
+  // is pulled up as the page scrolls until it reaches the very top, where it then stays put.
+  if (yearHead) {
+    const rest = parseFloat(getComputedStyle(appScroll).paddingTop) || 0;
+    const minTop = appHeader.offsetTop || 0;
+    yearHead.style.top = `${Math.max(minTop, rest - appScroll.scrollTop)}px`;
+  }
 }
 
 // The page content starts below the header, so tell the scrolling area how tall it is.
@@ -1640,9 +2937,18 @@ function measureHeader() {
   followScroll();
 }
 
+// The month list starts below the year card, so tell it how tall the card is.
+function measureYearHead() {
+  if (!yearHead || !yearHead.offsetHeight) return;
+  document.documentElement.style.setProperty("--year-head-h", `${yearHead.offsetHeight}px`);
+}
+
 appScroll.addEventListener("scroll", followScroll, { passive: true });
 measureHeader();
-if (typeof ResizeObserver === "function") new ResizeObserver(measureHeader).observe(appHeader);
+if (typeof ResizeObserver === "function") {
+  new ResizeObserver(measureHeader).observe(appHeader);
+  if (yearHead) new ResizeObserver(measureYearHead).observe(yearHead);
+}
 // Let the keyboard scroll the page (arrow keys, space) without a click first.
 appScroll.focus({ preventScroll: true });
 
@@ -1652,139 +2958,29 @@ document.addEventListener("click", (event) => {
   if (button) showTab(button.dataset.tab);
 });
 
-const backupButtons = ["#backup-run", "#import-run"].map((selector) => document.querySelector(selector));
-const importFile = document.querySelector("#import-file");
-
-/** Run one backup action with every backup button disabled, and show any error. */
-async function runBackup(task) {
-  backupButtons.forEach((button) => { button.disabled = true; });
-  try {
-    await task();
-  } catch (error) {
-    if (error?.name !== "AbortError") showStatus(error?.message || "Something went wrong.");
-  } finally {
-    backupButtons.forEach((button) => { button.disabled = false; });
-  }
-}
-
-async function backupText() {
-  return JSON.stringify(buildBackup(await readSnapshot()), null, 2);
-}
-
-// The reminder switch and the time of the last backup both live in the app's settings.
-let reminderOn = false;
-let lastBackup = null;
-const reminderCard = document.querySelector("#backup-reminder-card");
-const reminderSwitch = document.querySelector("#backup-reminder");
-
-function updateBackupReminder() {
-  const show = reminderOn && backupOverdue(lastBackup);
-  reminderCard.hidden = !show;
-  if (!show) return;
-  const days = daysSinceBackup(lastBackup);
-  document.querySelector("#backup-reminder-text").textContent = days === null
-    ? "You haven't backed up your data yet."
-    : `Your last backup was ${days} days ago.`;
-}
-
-function setReminder(enabled) {
-  reminderOn = enabled;
-  reminderSwitch.setAttribute("aria-checked", String(enabled));
-  updateBackupReminder();
-}
-
-function markBackedUp() {
-  lastBackup = new Date().toISOString();
-  saveSetting("lastBackup", lastBackup).catch(() => {});
-  updateBackupReminder();
-}
-
-reminderSwitch.addEventListener("click", () => {
-  setReminder(reminderSwitch.getAttribute("aria-checked") !== "true");
-  saveSetting("backupReminder", reminderOn).catch(() => {});
-});
-
-document.querySelector("#backup-reminder-btn").addEventListener("click", () => {
-  showTab("settings");
-  document.querySelector("#backup-panel").scrollIntoView({ block: "start" });
-});
-
-document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") updateBackupReminder();
-});
-
-function requireDrive() {
-  if (!driveConfigured()) {
-    throw new Error("Google Drive isn't set up yet. Add a Google client ID in src/drive.js.");
-  }
-}
-
-async function restoreFrom(text) {
-  const backup = parseBackup(text);
-  await importSnapshot(backup);
-  showStatus(`Imported ${backup.meals.length} meals and ${backup.history.length} calculations.`);
-  window.setTimeout(() => window.location.reload(), 1400);
-}
-
-function chosen(name) {
-  return document.querySelector(`input[name="${name}"]:checked`).value;
-}
-
-async function backupToDevice() {
-  const file = new File([await backupText()], backupFileName(), { type: "application/json" });
-  // On a phone the share sheet offers "Save to Files"; elsewhere a normal download works.
-  if (window.matchMedia("(pointer: coarse)").matches && navigator.canShare?.({ files: [file] })) {
-    await navigator.share({ files: [file], title: "MacroMuscle backup" });
-  } else {
-    const link = document.createElement("a");
-    link.href = URL.createObjectURL(file);
-    link.download = file.name;
-    link.click();
-    window.setTimeout(() => URL.revokeObjectURL(link.href), 4000);
-  }
-  markBackedUp();
-  showStatus("Backup saved.");
-}
-
-async function backupToDrive() {
-  requireDrive();
-  await uploadBackup(await backupText());
-  markBackedUp();
-  showStatus("Backed up to Google Drive.");
-}
-
-document.querySelector("#backup-run").addEventListener("click", () => runBackup(
-  chosen("backup-target") === "drive" ? backupToDrive : backupToDevice,
-));
-
-document.querySelector("#import-run").addEventListener("click", () => {
-  if (chosen("import-target") === "device") {
-    importFile.click();
-    return;
-  }
-  runBackup(async () => {
-    requireDrive();
-    await restoreFrom(await downloadBackup());
-  });
-});
-
-importFile.addEventListener("change", () => {
-  const file = importFile.files[0];
-  importFile.value = "";
-  if (file) runBackup(async () => restoreFrom(await file.text()));
-});
 
 const confirmModal = document.querySelector("#confirm-modal");
 const confirmCancel = document.querySelector("#confirm-cancel");
 const confirmDelete = document.querySelector("#confirm-delete");
 let answerConfirm = null;
 
-/** Show the delete confirmation. Resolves true on Delete, false on Cancel, Escape, or a tap outside. */
-function askToDelete() {
+/** Show a confirmation dialog. Resolves true on confirm, false on Cancel/Escape/tap-outside. */
+function askConfirm({ title, body, confirmLabel }) {
+  document.querySelector("#confirm-title").textContent = title;
+  document.querySelector("#confirm-text").textContent = body;
+  confirmDelete.textContent = confirmLabel;
   confirmModal.hidden = false;
   confirmCancel.focus();
   return new Promise((resolve) => {
     answerConfirm = resolve;
+  });
+}
+
+function askToDelete() {
+  return askConfirm({
+    title: "Delete all app data?",
+    body: "This removes your profile, goals, meals, history, and settings from this browser. It cannot be undone.",
+    confirmLabel: "Delete",
   });
 }
 
@@ -1898,6 +3094,7 @@ const calendarMonth = document.querySelector("#calendar-month");
 const calendarGrid = document.querySelector("#calendar-grid");
 let shownMonth = new Date();
 let allMeals = [];
+let allHistory = [];
 
 function groupMealsByDay() {
   const byDay = new Map();
@@ -1916,7 +3113,23 @@ function dayDot(year, month, day, mealsByDay) {
   const isToday = mealDay(current) === mealDay(today);
   const goals = current < startOfDay(today) ? goalsOnDay(goalLog, isoDate(current), null) : null;
   const reached = goals ? goalReached(goals, mealsByDay.get(mealDay(current))) : null;
-  dot.className = ["day-dot", isToday ? "is-today" : "", reached === true ? "is-met" : "", reached === false ? "is-missed" : ""]
+  const hasWorkout = Boolean(recordedWorkouts[isoDate(current)]?.length);
+  const dayIndex = (current.getDay() + 6) % 7;
+  const split = workoutPlan ? SPLITS.find((s) => s.id === workoutPlan.splitId) : null;
+  const dayType = split?.schedule?.[dayIndex] ?? "";
+  const firstWorkoutDate = Object.keys(recordedWorkouts).sort()[0] ?? null;
+  const workoutTrackingActive = firstWorkoutDate !== null && isoDate(current) >= firstWorkoutDate;
+  const workoutExpected = workoutTrackingActive && Boolean(workoutPlan && dayType && dayType !== "Rest");
+  const isPast = current < startOfDay(today);
+  let combined = null;
+  if (isPast) {
+    const mealConfigured = goals !== null;
+    const mealMet = !mealConfigured || reached === true;
+    const workoutOk = !workoutExpected || hasWorkout;
+    const nothingConfigured = !mealConfigured && !workoutExpected;
+    combined = nothingConfigured ? null : (mealMet && workoutOk ? true : false);
+  }
+  dot.className = ["day-dot", isToday ? "is-today" : "", combined === true ? "is-met" : "", combined === false ? "is-missed" : ""]
     .filter(Boolean)
     .join(" ");
   dot.setAttribute("role", "gridcell");
@@ -2017,10 +3230,13 @@ function renderYear(year) {
     if (new Date(year, month, 1) > limit) break;
     yearMonths.append(monthCard(year, month, mealsByDay));
   }
+  measureYearHead();
   appScroll.scrollTo(0, 0);
+  followScroll();
   if (year === now.getFullYear()) {
     requestAnimationFrame(() => {
       yearMonths.querySelector(`[data-month="${year}-${now.getMonth()}"]`)?.scrollIntoView({ block: "center" });
+      followScroll();
     });
   }
 }
@@ -2050,41 +3266,190 @@ function applyTheme(enabled) {
 darkMode.addEventListener("click", () => {
   const enabled = darkMode.getAttribute("aria-checked") !== "true";
   applyTheme(enabled);
-  saveSetting("theme", enabled ? "dark" : "light").catch(() => {});
+  saveThemeDebounced(enabled ? "dark" : "light");
 });
 
 fillPicker("activity", ACTIVITIES, DEFAULTS.activity);
 fillPicker("goal", GOALS, DEFAULTS.goal);
 writeForm(DEFAULTS);
 
-try {
-  applyTheme(await getSetting("theme") === "dark");
-  applyTextSize(await getSetting("textSize"));
-  navOrder = normalizeOrder(await getSetting("navTabs"));
-  renderTabBar();
-  renderNavList();
-  lastBackup = await getSetting("lastBackup");
-  setReminder(await getSetting("backupReminder") === true);
-  const savedGoals = (await getSetting("goals")) || {};
-  // Days before goals were recorded take theirs from that day's last saved calculation.
-  goalLog = { ...goalsFromHistory(await listHistory(), isoDate(new Date())), ...savedGoals };
-  if (Object.keys(goalLog).length !== Object.keys(savedGoals).length) {
-    saveSetting("goals", goalLog).catch(() => {});
+/**
+ * Load all app data and render the UI.
+ * @param {object|null} snapshot - optional pre-fetched snapshot
+ *   ({ settings, history, meals }) to avoid adapter round-trips.
+ *   When null, reads from the active storage adapter.
+ */
+async function loadAppData(snapshot = null) {
+  try {
+    // Fetch everything in one round-trip when no snapshot is supplied, rather
+    // than making 7 sequential individual reads that each trigger a repaint.
+    if (!snapshot) snapshot = await readSnapshot();
+
+    const get = (key) => Promise.resolve(snapshot.settings[key]?.value ?? null);
+    const getHistory = () => Promise.resolve(snapshot.history);
+    const getMeals = () => Promise.resolve(snapshot.meals);
+
+    applyTheme(await get("theme") === "dark");
+    applyTextSize(await get("textSize"));
+    navOrder = normalizeOrder(await get("navTabs"));
+    renderTabBar();
+    renderNavCustomizer();
+
+    const savedGoals = (await get("goals")) || {};
+    allHistory = await getHistory();
+    // Days before goals were recorded take theirs from that day's last saved calculation.
+    goalLog = { ...goalsFromHistory(allHistory, isoDate(new Date())), ...savedGoals };
+    if (Object.keys(goalLog).length !== Object.keys(savedGoals).length) {
+      saveSetting("goals", goalLog).catch(() => {});
+    }
+    const saved = await get("profile");
+    if (saved) {
+      writeForm(saved);
+      const result = calculate(saved);
+      if (result.ok) renderResults(result);
+      else setMacrosPrompt(true);
+    } else {
+      setMacrosPrompt(true);
+    }
+    recordedWorkouts = (await get("recordedWorkouts")) ?? {};
+    const savedPlan = await get("workoutPlan");
+    // Normalise: older saves used array-of-arrays; current format uses a string-keyed object.
+    if (savedPlan) {
+      const w = savedPlan.workouts;
+      workoutPlan = {
+        ...savedPlan,
+        workouts: Array.isArray(w)
+          ? Object.fromEntries(w.map((v, i) => [String(i), v]))
+          : (w ?? {}),
+      };
+    } else {
+      workoutPlan = null;
+    }
+    renderTrainView();
+    renderToday(await getMeals());
+  } catch (error) {
+    renderToday([]);
+    showStatus(error?.message || "Local storage is unavailable in this browser.");
   }
-  const saved = await getSetting("profile");
-  if (saved) {
-    writeForm(saved);
-    const result = calculate(saved);
-    if (result.ok) renderResults(result);
-    else setMacrosPrompt(true);
-  } else {
-    setMacrosPrompt(true);
-  }
-  renderToday(await listMeals());
-} catch (error) {
-  renderToday([]);
-  showStatus(error?.message || "Local storage is unavailable in this browser.");
 }
+
+// ── QR code — encode the current origin so any device on the same network can scan ──
+QRCode.toCanvas(document.getElementById("qr-canvas"), window.location.origin, {
+  width: 164,
+  margin: 1,
+  color: { dark: "#1a1a1a", light: "#ffffff" },
+}).catch(() => {});
+document.getElementById("qr-label").textContent = "Share App";
+
+// DOM refs used by both the cache-first pass and the Firebase refresh.
+const menuLogin = document.querySelector("#menu-login");
+const menuLogout = document.querySelector("#menu-logout");
+const menuUser = document.querySelector("#menu-user");
+const menuUserPhoto = document.querySelector("#menu-user-photo");
+const menuUserName = document.querySelector("#menu-user-name");
+const menuUserEmail = document.querySelector("#menu-user-email");
+const proBadge = document.querySelector("#pro-badge");
+
+/** Apply a profile object (from cache or Firebase) to the sidebar + header. */
+const deleteDataSection = document.querySelector("#delete-data-section");
+
+function applyUserCard(profile) {
+  menuLogout.hidden = false;
+  menuUser.hidden = false;
+  menuLogin.hidden = true;
+  deleteDataSection.hidden = true;
+  const photoSrc = profile.photoDataURL || profile.photoURL;
+  if (photoSrc) {
+    menuUserPhoto.src = photoSrc;
+    menuUserPhoto.alt = profile.displayName || "Profile photo";
+    menuUserPhoto.hidden = false;
+  } else {
+    menuUserPhoto.hidden = true;
+  }
+  menuUserName.textContent = profile.displayName || "";
+  menuUserEmail.textContent = profile.email || "";
+  proBadge.hidden = profile.subscriptionType !== "pro";
+}
+
+// ── Phase 1: render from cache immediately (synchronous, zero network) ────────
+const cached = readProfileCache();
+if (cached) {
+  applyUserCard(cached);
+} else {
+  // No cache yet — keep Login visible until Firebase resolves.
+  menuLogin.hidden = false;
+}
+
+// ── Phase 2a: render instantly from Firestore's local IndexedDB cache ─────────
+// readSnapshotFromCache() reads the Firestore SDK's own IndexedDB without
+// waiting for Firebase Auth — same data, zero network, zero Auth delay.
+// Falls back silently if the cache is empty (first-ever load on this device).
+if (cached?.uid) {
+  try {
+    const snapshot = await readSnapshotFromCache(cached.uid);
+    await loadAppData(snapshot);
+  } catch {
+    // Cache miss — first load or cache was cleared. UI stays at defaults
+    // until the Firestore network read completes in Phase 2b.
+  }
+} else {
+  // Not logged in — local db.js is empty (cleared on sign-out). Render defaults.
+  await loadAppData();
+}
+
+// Register the login handler immediately so tapping Sign In works even if
+// initStorage() hasn't resolved yet.
+menuLogin.addEventListener("click", async () => {
+  try {
+    await signInWithGoogle();
+    // storage.js's onAuthStateChanged fires and reloads the page automatically.
+  } catch (err) {
+    showStatus(err.message || "Sign-in failed.");
+  }
+});
+
+// ── Phase 2b: wait for Firebase Auth, then background-refresh from Firestore ──
+// initStorage() switches the adapter to cloud if the user is signed in.
+// We then re-run loadAppData() to pick up any changes from other devices.
+await initStorage();
+
+const currentUser = getCurrentUser();
+if (currentUser) {
+  // Background-refresh from Firestore network (updates UI if remote data changed).
+  loadAppData().catch(() => {});
+  // Refresh profile card from Firestore.
+  refreshProfileCache(currentUser).then((fresh) => {
+    applyUserCard(fresh);
+  }).catch(() => {});
+} else {
+  // Not signed in — clear any stale cache and show Login.
+  clearProfileCache();
+  menuLogout.hidden = true;
+  menuUser.hidden = true;
+  menuLogin.hidden = false;
+  proBadge.hidden = true;
+  deleteDataSection.hidden = false;
+}
+
+menuLogout.addEventListener("click", async () => {
+  const confirmed = await askConfirm({
+    title: "Sign out?",
+    body: "You'll be switched to local storage. Sign back in anytime to sync your data.",
+    confirmLabel: "Sign out",
+  });
+  if (!confirmed) return;
+  try {
+    // Clear profile cache first so the reload doesn't see a stale UID and
+    // attempt to read from Firestore's local IndexedDB cache.
+    clearProfileCache();
+    // Clear local IndexedDB before signing out so no stale data remains.
+    await deleteAllData();
+    await signOut();
+    // storage.js's onAuthStateChanged fires and reloads the page automatically.
+  } catch (err) {
+    showStatus(err.message || "Sign-out failed.");
+  }
+});
 
 // Keep the splash up for at least 700 ms, then fade it out once the app has loaded.
 window.setTimeout(() => {

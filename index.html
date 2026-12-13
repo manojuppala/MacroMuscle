@@ -26,7 +26,10 @@
     } catch (error) {}
   </script>
   <div id="splash" class="splash" aria-hidden="true">
-    <img src="macromuscle.PNG" alt="">
+    <div class="splash-inner">
+      <img src="macromuscle.PNG" alt="">
+      <p class="splash-text">Macro<span class="brand-accent">Muscle</span></p>
+    </div>
   </div>
   <script>
     // Safety net: never leave the splash up if the app fails to start.
@@ -39,7 +42,7 @@
     <div class="header-copy">
       <div class="title-row">
         <img class="brand-logo" src="macromuscle.PNG" alt="" width="52" height="52">
-        <h1>Macro<span class="brand-accent">Muscle</span></h1>
+        <h1>Macro<span class="brand-accent">Muscle</span><span id="pro-badge" class="pro-badge" hidden>PRO</span></h1>
       </div>
       <p class="lede">Every rep. Every calorie. Every evolution.</p>
     </div>
@@ -52,13 +55,7 @@
   <div id="app-scroll" class="app-scroll" tabindex="-1">
   <main>
     <section id="view-home" class="view" data-view="home">
-      <section id="backup-reminder-card" class="panel install-card" hidden>
-        <div>
-          <strong>Time to back up</strong>
-          <p id="backup-reminder-text" class="fine-print"></p>
-        </div>
-        <button id="backup-reminder-btn" class="primary" type="button">Back up</button>
-      </section>
+
       <section id="install-card" class="panel install-card" hidden>
         <div>
           <strong>Install MacroMuscle</strong>
@@ -71,12 +68,21 @@
         <h2>Estimate calories, protein, carbs, and fat.</h2>
         <button type="button" data-tab="macros">Calculate</button>
       </section>
-      <section class="panel home-actions">
-        <p><span>Hit the</span><strong>Gym?</strong></p>
-        <button type="button">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9v6M18 9v6M3 10.5v3M21 10.5v3M6 12h12"/></svg>
-          <span>Train</span>
-        </button>
+      <section id="home-split-card" class="panel home-actions" hidden>
+        <p class="eyebrow">Workout split</p>
+        <h2>Build your weekly workout plan.</h2>
+        <button class="primary" type="button" data-tab="train">Plan workout</button>
+      </section>
+      <section id="home-workout-card" class="panel today-meals" hidden>
+        <div class="train-home-head">
+          <p id="home-workout-day" class="eyebrow"></p>
+        </div>
+        <p id="home-rest-day" class="lede" hidden>Rest day. Recover well.</p>
+        <ul id="home-workout-list" class="today-list" hidden></ul>
+        <div id="home-no-workouts" hidden>
+          <p class="lede">You have no workouts selected for today.</p>
+          <button id="home-add-workouts-btn" class="primary" type="button" style="width:100%;margin-top:0.75rem;">Add workouts</button>
+        </div>
       </section>
       <section class="panel calendar-card" aria-label="Calendar">
         <div class="calendar-head">
@@ -99,22 +105,47 @@
     </section>
 
     <section id="view-train" class="view" data-view="train" hidden>
-      <section id="split-home" class="panel split-card">
-        <p class="eyebrow">Training</p>
-        <h2>Workout split</h2>
-        <p class="lede">Choose how to organise your training week.</p>
-        <button id="split-open" class="primary" type="button">Workout split</button>
+      <section id="train-home" class="panel today-meals" hidden>
+        <div class="train-home-head">
+          <p class="eyebrow" id="train-day-label"></p>
+          <button id="train-add-btn" class="workout-swap-btn train-add-btn" type="button" aria-label="Add workout">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
+        </div>
+        <p id="train-empty" class="lede" hidden>Rest day. Recover well.</p>
+        <div id="train-no-workouts" hidden>
+          <p class="lede">You have no workouts selected for today.</p>
+          <button id="add-workouts-btn" class="primary" type="button" style="width:100%;margin-top:0.75rem;">Add workouts</button>
+        </div>
+        <ul id="train-list" class="today-list" hidden></ul>
+        <button type="button" class="link-row" data-tab="diet-history">
+          <span>History</span>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 6 15.5 12l-6 6"/></svg>
+        </button>
       </section>
-      <section id="split-options" class="panel" hidden>
+      <div id="train-actions" class="train-actions" hidden>
+        <button id="change-plan" class="primary split-start" type="button">Edit split</button>
+        <button id="delete-plan" class="delete-plan-btn" type="button">Delete</button>
+      </div>
+      <section id="split-options" class="panel">
         <p class="eyebrow">Workout split</p>
-        <ul class="split-list">
-          <li><button type="button" class="split-option" data-split="full-body"><strong>Full Body</strong></button></li>
-          <li><button type="button" class="split-option" data-split="push-pull-legs"><strong>Push Pull Legs</strong></button></li>
-          <li><button type="button" class="split-option" data-split="upper-lower"><strong>Upper Lower Split</strong></button></li>
-          <li><button type="button" class="split-option" data-split="body-part"><strong>Body Part Workout</strong></button></li>
-          <li><button type="button" class="split-option" data-split="custom"><strong>Custom</strong></button></li>
-        </ul>
-        <button id="split-cancel" class="ghost" type="button">Cancel</button>
+        <ul class="split-list" id="split-list"></ul>
+      </section>
+      <section id="plan-builder" hidden>
+        <div class="plan-nav panel">
+          <button id="plan-back" class="icon-btn" type="button">
+            <span class="sr-only">Back to splits</span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
+          </button>
+          <h2 id="plan-title" class="plan-title"></h2>
+          <button id="plan-go" class="primary plan-go-btn" type="button">Let's go</button>
+        </div>
+        <div id="plan-day-tabs" class="plan-day-tabs"></div>
+        <div class="plan-day-body panel">
+          <input id="plan-search" type="search" placeholder="Search exercises…" autocomplete="off">
+          <div id="plan-selected"></div>
+          <ul id="plan-exercise-list" class="plan-exercise-list"></ul>
+        </div>
       </section>
     </section>
 
@@ -126,7 +157,9 @@
         </button>
       </section>
       <section id="today-meals" class="panel today-meals" aria-live="polite">
-        <p class="eyebrow">Today</p>
+        <div class="train-home-head">
+          <p class="eyebrow">Today</p>
+        </div>
         <p id="today-empty" class="lede">Empty, aren't you hungry?</p>
         <ul id="today-list" class="today-list" hidden></ul>
         <button type="button" class="link-row" data-tab="diet-history">
@@ -182,6 +215,7 @@
 
     <section id="view-macros" class="view" data-view="macros" hidden>
     <form id="calc-form" class="panel" novalidate>
+      <p class="eyebrow">Calculate macros</p>
       <div class="unit-switch" role="group" aria-label="Units">
         <button type="button" data-units="metric" aria-pressed="true">Metric</button>
         <button type="button" data-units="us" aria-pressed="false">US units</button>
@@ -305,8 +339,19 @@
 
     <section id="view-charts" class="view" data-view="charts" hidden>
       <section class="panel chart-card">
+        <p class="eyebrow">Macros</p>
+        <h2>Daily Macros</h2>
+        <p id="macros-chart-range" class="fine-print"></p>
+        <div id="macros-chart" class="chart"></div>
+        <ul class="chart-legend">
+          <li><i class="swatch-protein"></i>Protein (g)</li>
+          <li><i class="swatch-carbs"></i>Carbs (g)</li>
+          <li><i class="swatch-fat"></i>Fat (g)</li>
+        </ul>
+      </section>
+      <section class="panel chart-card">
         <p class="eyebrow">Protein</p>
-        <h2>Protein intake</h2>
+        <h2>Protein Intake</h2>
         <p id="chart-range" class="fine-print"></p>
         <div id="chart-view" class="seg seg-2" role="radiogroup" aria-label="Chart range">
           <span class="seg-pill" aria-hidden="true"></span>
@@ -320,21 +365,32 @@
         </ul>
         <p id="chart-note" class="fine-print chart-note" hidden>Calculate your macros on the Macros page to see your required protein.</p>
       </section>
+      <section class="panel chart-card">
+        <p class="eyebrow">BMI</p>
+        <h2>BMI Trend</h2>
+        <p id="bmi-chart-range" class="fine-print"></p>
+        <div id="bmi-chart" class="chart"></div>
+        <ul class="chart-legend">
+          <li><i class="swatch-bmi-actual"></i>Your BMI</li>
+          <li><svg class="swatch-bmi-ideal-line" viewBox="0 0 18 6" aria-hidden="true"><line x1="0" y1="3" x2="18" y2="3" stroke="#babec7" stroke-width="1.5" stroke-dasharray="4 4"/></svg>Ideal BMI (22)</li>
+        </ul>
+        <p id="bmi-chart-note" class="fine-print chart-note" hidden>Calculate your macros on the Macros page to see your BMI trend.</p>
+      </section>
     </section>
 
     <section id="view-calendar" class="view" data-view="calendar" hidden>
+      <div class="year-head">
+        <button id="year-prev" class="icon-btn" type="button">
+          <span class="sr-only">Previous year</span>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 6 8.5 12l6 6"/></svg>
+        </button>
+        <h2 id="year-label">Year</h2>
+        <button id="year-next" class="icon-btn" type="button">
+          <span class="sr-only">Next year</span>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 6 15.5 12l-6 6"/></svg>
+        </button>
+      </div>
       <section class="panel year-calendar">
-        <div class="year-head">
-          <button id="year-prev" class="icon-btn" type="button">
-            <span class="sr-only">Previous year</span>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 6 8.5 12l6 6"/></svg>
-          </button>
-          <h2 id="year-label">Year</h2>
-          <button id="year-next" class="icon-btn" type="button">
-            <span class="sr-only">Next year</span>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 6 15.5 12l-6 6"/></svg>
-          </button>
-        </div>
         <div id="year-months" class="year-months"></div>
       </section>
     </section>
@@ -373,8 +429,13 @@
         <p class="eyebrow">Meals</p>
         <p id="day-empty" class="lede">No meals logged this day.</p>
         <ul id="day-list" class="today-list" hidden></ul>
+        <button id="history-add-meal" class="primary history-add" type="button">Add Meal</button>
       </section>
-      <button id="history-add-meal" class="primary history-add" type="button">Add Meal</button>
+      <section id="history-workouts" class="panel today-meals" hidden>
+        <p class="eyebrow">Workouts</p>
+        <p id="history-workouts-empty" class="lede">No workouts scheduled for this day.</p>
+        <ul id="history-workouts-list" class="today-list" hidden></ul>
+      </section>
     </section>
 
     <section id="view-settings" class="view" data-view="settings" hidden>
@@ -401,52 +462,14 @@
         </div>
         <div class="nav-setting">
           <strong>Customize navbar</strong>
-          <p class="fine-print">Customize your bottom navbar quick shortcuts.</p>
-          <ul id="nav-list" class="nav-list" aria-label="Customize navbar"></ul>
+          <p class="fine-print">Drag available items into the navbar, or drag to rearrange.</p>
+          <div id="nav-preview" class="nav-preview" role="group" aria-label="Current navbar slots"></div>
+          <div id="nav-pool" class="nav-pool" role="group" aria-label="Available pages"></div>
         </div>
         <button id="reset-settings" class="reset-btn" type="button">Reset Settings</button>
       </section>
-      <section id="backup-panel" class="panel settings-panel backup-panel">
-        <p class="eyebrow">Backup</p>
-        <fieldset class="choice-group">
-          <legend class="sr-only">Back up to</legend>
-          <label class="choice">
-            <input type="radio" name="backup-target" value="device" checked>
-            <span class="choice-text"><strong>Back up to this device</strong><small class="fine-print">Save all your data as a file.</small></span>
-          </label>
-          <label class="choice">
-            <input type="radio" name="backup-target" value="drive">
-            <span class="choice-text"><strong>Back up to Google Drive</strong><small class="fine-print">Save all your data to your Google Drive.</small></span>
-          </label>
-        </fieldset>
-        <button id="backup-run" class="primary" type="button">Backup</button>
-        <div class="setting-row reminder-row">
-          <div>
-            <strong>Backup reminder</strong>
-            <p class="fine-print">Show a reminder on the Home screen when your last backup is over a week old.</p>
-          </div>
-          <button id="backup-reminder" class="switch" type="button" role="switch" aria-checked="false">
-            <span class="sr-only">Backup reminder</span>
-          </button>
-        </div>
-      </section>
-      <section class="panel settings-panel backup-panel">
-        <p class="eyebrow">Import</p>
-        <fieldset class="choice-group">
-          <legend class="sr-only">Import from</legend>
-          <label class="choice">
-            <input type="radio" name="import-target" value="device" checked>
-            <span class="choice-text"><strong>Import from this device</strong><small class="fine-print">Add the data from a backup file. Nothing is removed.</small></span>
-          </label>
-          <label class="choice">
-            <input type="radio" name="import-target" value="drive">
-            <span class="choice-text"><strong>Import from Google Drive</strong><small class="fine-print">Add the data from your Drive backup. Nothing is removed.</small></span>
-          </label>
-        </fieldset>
-        <button id="import-run" class="primary" type="button">Import</button>
-        <input id="import-file" type="file" accept="application/json,.json" hidden>
-      </section>
-      <section class="panel settings-panel">
+
+      <section id="delete-data-section" class="panel settings-panel" hidden>
         <p class="eyebrow">Data</p>
         <div class="setting-row">
           <div>
@@ -471,12 +494,6 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
       </button>
     </div>
-    <button type="button" class="menu-item" data-tab="home">
-      <span class="menu-item-icon" aria-hidden="true">
-        <svg viewBox="0 0 24 24"><path d="M4 11.5 12 4l8 7.5"/><path d="M7 10.5V20h10v-9.5"/></svg>
-      </span>
-      <span>Home</span>
-    </button>
     <button type="button" class="menu-item" data-tab="train">
       <span class="menu-item-icon" aria-hidden="true">
         <svg viewBox="0 0 24 24"><path d="M6 9v6M18 9v6M3 10.5v3M21 10.5v3M6 12h12"/></svg>
@@ -519,7 +536,39 @@
       </span>
       <span>Settings</span>
     </button>
+    <div class="menu-qr" aria-label="QR code for this app">
+      <canvas id="qr-canvas"></canvas>
+      <p id="qr-label" class="fine-print menu-qr-label"></p>
+    </div>
+    <button type="button" class="menu-item" id="menu-login" hidden>
+      <span class="menu-item-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg>
+      </span>
+      <span>Login</span>
+    </button>
+    <div id="menu-user" class="menu-user" hidden>
+      <img id="menu-user-photo" class="menu-user-photo" src="" alt="" width="40" height="40">
+      <div class="menu-user-text">
+        <strong id="menu-user-name"></strong>
+        <span id="menu-user-email" class="fine-print"></span>
+      </div>
+    </div>
+    <button type="button" class="menu-item" id="menu-logout" hidden>
+      <span class="menu-item-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+      </span>
+      <span>Logout</span>
+    </button>
   </aside>
+
+  <div id="swap-modal" class="confirm-modal" hidden>
+    <div class="confirm-card swap-card" role="dialog" aria-modal="true" aria-labelledby="swap-title">
+      <h2 id="swap-title">Swap workout</h2>
+      <input id="swap-search" type="search" placeholder="Search exercises…" autocomplete="off" style="margin-bottom:0.75rem;">
+      <ul id="swap-list" class="plan-exercise-list swap-list"></ul>
+      <button id="swap-confirm" class="primary" type="button" style="width:100%;margin-top:0.75rem;" hidden>Confirm</button>
+    </div>
+  </div>
 
   <div id="confirm-modal" class="confirm-modal" hidden>
     <div class="confirm-card" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-text">

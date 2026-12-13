@@ -1,0 +1,9 @@
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+# .firebaserc contains the Firebase project ID, which Netlify's scanner
+# mistakes for a secret because it matches VITE_FIREBASE_PROJECT_ID.
+# The project ID is a public identifier, not a credential.
+[build.environment]
+  SECRETS_SCAN_OMIT_PATHS = ".firebaserc"

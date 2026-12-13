@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { goalReached, goalsFromHistory, goalsOnDay } from "../src/store.js";
 import { DEFAULT_ORDER, NAV_SIZE, moveItem, normalizeOrder, tabsFromOrder } from "../src/nav.js";
-import { linePoints, monthDays, niceMax, pathFor, weekDays, yTicks } from "../src/charts.js";
+import { linePoints, monthDays, niceMax, pathFor, stackedBars, weekDays, yTicks } from "../src/charts.js";
 
 test("the chart covers every day of the month, or the Sunday-to-Saturday week", () => {
   const december = monthDays(new Date(2026, 11, 6));
@@ -35,6 +35,20 @@ test("chart axes leave headroom and points land inside the plotting area", () =>
   assert.equal(points[4].y, 110, "values below zero are held at the bottom");
   assert.equal(linePoints([5], box, 10)[0].x, 110, "a single point sits in the middle");
   assert.equal(pathFor(points.slice(0, 2)), "M10.0 110.0 L60.0 60.0");
+});
+
+test("stacked bars sit side by side and grow upward from the baseline", () => {
+  const box = { left: 10, top: 10, width: 200, height: 100 };
+  const bars = stackedBars([[20, 30], null, [0, 50]], box, 100, 0);
+  assert.equal(bars.length, 3);
+  assert.equal(bars[0].width, bars[1].width);
+  assert.ok(bars[1].x > bars[0].x, "each day keeps its own slot");
+  assert.equal(bars[1].total, null, "a future day draws nothing");
+  assert.deepEqual(bars[1].segments, []);
+  assert.equal(bars[0].total, 50);
+  assert.deepEqual(bars[0].segments.map((segment) => [segment.y, segment.height]), [[90, 20], [60, 30]]);
+  assert.equal(bars[2].segments[0].height, 0, "a zero macro adds no height");
+  assert.equal(bars[2].segments[1].y, 60);
 });
 
 test("a missing day breaks the line instead of dropping it to zero", () => {
