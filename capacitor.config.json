@@ -1,0 +1,11 @@
+{
+  "appId": "com.macromuscle.app",
+  "appName": "MacroMuscle",
+  "webDir": "dist",
+  "plugins": {
+    "FirebaseAuthentication": {
+      "skipNativeAuth": false,
+      "providers": ["google.com"]
+    }
+  }
+}

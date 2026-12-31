@@ -3069,7 +3069,7 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") closeInstallHelp();
 });
 
-if ("serviceWorker" in navigator) {
+if (!window.Capacitor?.isNativePlatform?.() && "serviceWorker" in navigator) {
   // An installed app stays open in memory, so a new version would never show. When a
   // new service worker takes over an app that already had one, reload once to use it.
   const hadController = Boolean(navigator.serviceWorker.controller);

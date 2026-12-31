@@ -9,12 +9,20 @@
     "build": "vite build",
     "preview": "vite preview",
     "start": "node scripts/serve.mjs",
-    "test": "node --test"
+    "test": "node --test",
+    "build:native": "vite build && npx cap sync",
+    "cap:android": "npx cap open android",
+    "cap:ios": "npx cap open ios"
   },
   "devDependencies": {
     "vite": "^8.4.2"
   },
   "dependencies": {
+    "@capacitor-firebase/authentication": "^9.0.0",
+    "@capacitor/android": "^9.2.1",
+    "@capacitor/cli": "^9.2.1",
+    "@capacitor/core": "^9.2.1",
+    "@capacitor/ios": "^9.2.1",
     "firebase": "^13.5.0",
     "qrcode": "^1.5.4"
   }
